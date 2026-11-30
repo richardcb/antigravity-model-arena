@@ -576,7 +576,7 @@ export function resolveReactionTarget(
     case "anthropic":
       return { model: "claude-sonnet-5-5", effort: "none" };
     case "openai":
-      return { model: "gpt-5-mini", effort: "low" };
+      return { model: "gpt-6.1-terra", effort: "low" };
     case "xai":
       return { model: "grok-4.20-0309-non-reasoning", effort: "none" };
     case "gemini":

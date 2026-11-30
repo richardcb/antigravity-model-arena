@@ -22,7 +22,7 @@ test("resolveReactionTarget routes all 4 API providers to fast same-vendor sibli
     effort: "none",
   });
   assert.deepEqual(resolveReactionTarget("openai", "gpt-6.2-sol"), {
-    model: "gpt-5-mini",
+    model: "gpt-6.1-terra",
     effort: "low",
   });
   assert.deepEqual(resolveReactionTarget("xai", "grok-4.7"), {
@@ -42,7 +42,7 @@ test("resolveReactionTarget routes all 4 API providers to fast same-vendor sibli
 test("estimateCostUsd prices all 4 fast reaction sibling models via PRICE_TABLE", () => {
   // 1M input + 1M output -> inputPerM + outputPerM
   assert.equal(estimateCostUsd("claude-sonnet-5-5", 1_000_000, 1_000_000), 12);
-  assert.equal(estimateCostUsd("gpt-5-mini", 1_000_000, 1_000_000), 2.25);
+  assert.equal(estimateCostUsd("gpt-6.1-terra", 1_000_000, 1_000_000), 6);
   assert.equal(estimateCostUsd("grok-4.20-0309-non-reasoning", 1_000_000, 1_000_000), 3.75);
   assert.equal(estimateCostUsd("gemini-3.8-flash", 1_000_000, 1_000_000), 4.5);
 });
@@ -180,7 +180,7 @@ test("executePeerReactions uses fast siblings at maxTokens=4096, falls back on e
 
     // Check fast sibling models & maxTokens=4096 & effort & literal JSON in OpenAI input
     const oaiCall = calls.find((c) => c.url.includes("openai.com"));
-    assert.equal(oaiCall?.model, "gpt-5-mini");
+    assert.equal(oaiCall?.model, "gpt-6.1-terra");
     assert.equal(oaiCall?.body.max_output_tokens, 4096);
     assert.deepEqual(oaiCall?.body.reasoning, { effort: "low" });
     assert.match(String(oaiCall?.body.input ?? ""), /\bjson\b/i);
