@@ -321,6 +321,29 @@ button.sm {
   padding: 11px 12px;
 }
 
+.error-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-color: var(--danger);
+}
+
+.error-card > strong {
+  color: var(--danger);
+}
+
+.error-detail {
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--bg-1);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+}
+
 .card-subtle {
   border: 1px solid var(--border-2);
   border-radius: var(--r-card);

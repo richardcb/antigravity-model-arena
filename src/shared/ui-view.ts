@@ -14,8 +14,11 @@ import type {
   ArenaRun,
   CandidateResult,
   ClaimGroupBucket,
+  GroundingFileInfo,
+  JudgeVerdict,
   ProviderId,
   ProviderStatus,
+  ReactionType,
   ReasoningEffort,
   RunSummary,
 } from "./types.js";
@@ -236,16 +239,281 @@ function seatIconHtml(run: ArenaRun, c: CandidateResult | undefined, small = fal
   return iconHtml(c.provider, small);
 }
 
-export function esc(s: string): string {
-  return s
+/** HTML-escapes any value for text or quoted-attribute context. Never throws. */
+export function esc(s: unknown): string {
+  return toText(s)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
-export function shortSeatName(label: string): string {
-  return label.replace(/^Candidate\s+/i, "Seat ");
+// ── Defensive coercion of untrusted payloads ─────────────────────────
+// Everything below arrives from the server, which in turn stores model-written JSON
+// (verdicts, reactions). Any field may be missing or the wrong type.
+
+/** Coerces any value to display text without throwing. */
+export function toText(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (v === null || v === undefined) return "";
+  if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return String(v);
+  try {
+    return JSON.stringify(v) ?? "";
+  } catch {
+    return Object.prototype.toString.call(v);
+  }
+}
+
+function num(v: unknown, fallback = 0): number {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) return Number(v);
+  return fallback;
+}
+
+function optNum(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function optStr(v: unknown): string | undefined {
+  return v === undefined || v === null ? undefined : toText(v);
+}
+
+function arr(v: unknown): unknown[] {
+  return Array.isArray(v) ? v : [];
+}
+
+function obj(v: unknown): Record<string, unknown> {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+function oneOf<T extends string>(v: unknown, allowed: readonly T[], fallback: T): T {
+  return allowed.includes(v as T) ? (v as T) : fallback;
+}
+
+const CANDIDATE_STATUSES = ["pending", "running", "completed", "failed"] as const;
+const RUN_STATUSES = [
+  "framing",
+  "running_candidates",
+  "awaiting_native_gemini",
+  "running_reactions",
+  "running_judge",
+  "ready",
+  "error",
+] as const;
+const PROVIDER_IDS = ["anthropic", "openai", "xai", "gemini", "gemini-native"] as const;
+const BUCKETS = ["Contested", "Open", "Pivotal", "Kept"] as const;
+
+function normUsage(v: unknown) {
+  const u = obj(v);
+  return { inputTokens: num(u.inputTokens), outputTokens: num(u.outputTokens), estimatedCostUsd: num(u.estimatedCostUsd) };
+}
+
+function normCandidate(v: unknown, idx: number): CandidateResult {
+  const c = obj(v);
+  return {
+    label: toText(c.label) || `Candidate ${String.fromCharCode(65 + (idx % 26))}`,
+    order: num(c.order, idx),
+    provider: oneOf(c.provider, PROVIDER_IDS, "gemini-native"),
+    model: toText(c.model),
+    status: oneOf(c.status, CANDIDATE_STATUSES, "pending"),
+    outputDir: toText(c.outputDir),
+    response: toText(c.response),
+    rationale: toText(c.rationale),
+    artifacts: arr(c.artifacts).map((a) => {
+      const o = obj(a);
+      return { filename: toText(o.filename), absolutePath: toText(o.absolutePath), bytes: num(o.bytes) };
+    }),
+    toolTrace: arr(c.toolTrace).map((t) => {
+      const o = obj(t);
+      return {
+        turn: num(o.turn),
+        tool: toText(o.tool),
+        argsSummary: toText(o.argsSummary),
+        ok: o.ok !== false,
+        durationMs: num(o.durationMs),
+        error: optStr(o.error),
+      };
+    }),
+    turnMetrics: Array.isArray(c.turnMetrics)
+      ? c.turnMetrics.map((m) => {
+          const o = obj(m);
+          return {
+            turn: num(o.turn),
+            effort: toText(o.effort),
+            latencyMs: num(o.latencyMs),
+            inputTokens: num(o.inputTokens),
+            outputTokens: num(o.outputTokens),
+            toolCalls: num(o.toolCalls),
+            toolsDisabled: Boolean(o.toolsDisabled),
+            stopReason: optStr(o.stopReason),
+          };
+        })
+      : undefined,
+    stopReason: optStr(c.stopReason),
+    usage: normUsage(c.usage),
+    durationMs: num(c.durationMs),
+    startedAt: optStr(c.startedAt),
+    completedAt: optStr(c.completedAt),
+    finishOrder: optNum(c.finishOrder),
+    error: optStr(c.error) || undefined,
+  };
+}
+
+function normVerdict(v: unknown): JudgeVerdict | null {
+  if (!v || typeof v !== "object") return null;
+  const j = obj(v);
+  return {
+    judgeProvider: oneOf(j.judgeProvider, PROVIDER_IDS, "anthropic"),
+    judgeModel: toText(j.judgeModel),
+    recommendedBaseLabel: toText(j.recommendedBaseLabel),
+    baseOverrideDisqualifier: optStr(j.baseOverrideDisqualifier),
+    summary: toText(j.summary),
+    convergenceNote: toText(j.convergenceNote),
+    candidateScores: arr(j.candidateScores).map((s) => {
+      const o = obj(s);
+      const scores: Record<string, number> = {};
+      for (const [k, val] of Object.entries(obj(o.scores))) scores[k] = num(val);
+      return {
+        label: toText(o.label),
+        scores,
+        totalScore: num(o.totalScore),
+        strengths: arr(o.strengths).map(toText).filter(Boolean),
+        weaknesses: arr(o.weaknesses).map(toText).filter(Boolean),
+      };
+    }),
+    suggestedGrafts: arr(j.suggestedGrafts).map((g) => {
+      const o = obj(g);
+      return { fromLabel: toText(o.fromLabel), idea: toText(o.idea), why: toText(o.why) };
+    }),
+    usage: normUsage(j.usage),
+    durationMs: num(j.durationMs),
+    createdAt: toText(j.createdAt),
+  };
+}
+
+function normRound(v: unknown, idx: number): ArenaRound {
+  const r = obj(v);
+  const reactionErrors: Record<string, string> = {};
+  for (const [k, val] of Object.entries(obj(r.reactionErrors))) reactionErrors[k] = toText(val);
+  return {
+    roundIndex: num(r.roundIndex, idx),
+    prompt: toText(r.prompt),
+    steeringSnippets: [],
+    createdAt: toText(r.createdAt),
+    raceStartedAt: optStr(r.raceStartedAt),
+    candidates: arr(r.candidates).map(normCandidate),
+    reactions: arr(r.reactions).map((x) => {
+      const o = obj(x);
+      return {
+        id: toText(o.id),
+        fromLabel: toText(o.fromLabel),
+        targetLabel: toText(o.targetLabel),
+        type: toText(o.type) as ReactionType,
+        quote: toText(o.quote),
+        comment: toText(o.comment),
+      };
+    }),
+    claimMap: arr(r.claimMap).map((x, i) => {
+      const o = obj(x);
+      return {
+        id: toText(o.id) || `claim_${i + 1}`,
+        bucket: oneOf(o.bucket, BUCKETS, "Open"),
+        strongestReaction: toText(o.strongestReaction) as ReactionType,
+        originatorLabel: toText(o.originatorLabel),
+        quote: toText(o.quote),
+        reactions: arr(o.reactions).map((rx) => {
+          const q = obj(rx);
+          return { fromLabel: toText(q.fromLabel), type: toText(q.type) as ReactionType, comment: toText(q.comment) };
+        }),
+      };
+    }),
+    judgeVerdict: normVerdict(r.judgeVerdict),
+    reactionUsage: normUsage(r.reactionUsage),
+    reactionDurationMs: optNum(r.reactionDurationMs),
+    reactionErrors: Object.keys(reactionErrors).length ? reactionErrors : undefined,
+  };
+}
+
+/**
+ * Returns a fully-typed copy of a run payload: every string is a string, every number
+ * finite, every list an array. Idempotent. Returns null for anything that is not an object.
+ */
+export function normalizeRun(v: unknown): ArenaRun | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const r = obj(v);
+  return {
+    id: toText(r.id),
+    title: toText(r.title),
+    createdAt: toText(r.createdAt),
+    updatedAt: toText(r.updatedAt),
+    mode: r.mode === "tools" ? "tools" : "grounded",
+    workspacePath: optStr(r.workspacePath) ?? null,
+    contextFiles: arr(r.contextFiles).map((f) => {
+      const o = obj(f);
+      return {
+        relativePath: toText(o.relativePath),
+        absolutePath: toText(o.absolutePath),
+        bytes: num(o.bytes),
+        kind: toText(o.kind) as GroundingFileInfo["kind"],
+        truncated: Boolean(o.truncated),
+      };
+    }),
+    referenceText: toText(r.referenceText),
+    rubric: arr(r.rubric).map((x, i) => {
+      const o = obj(x);
+      return { id: toText(o.id) || `c${i + 1}`, name: toText(o.name), description: toText(o.description) };
+    }),
+    includeNativeGemini: Boolean(r.includeNativeGemini),
+    runReactions: Boolean(r.runReactions),
+    judgeProvider: oneOf(r.judgeProvider, ["anthropic", "openai", "xai", "gemini"] as const, "anthropic"),
+    revealed: Boolean(r.revealed),
+    status: oneOf(r.status, RUN_STATUSES, "ready"),
+    rounds: arr(r.rounds).map(normRound),
+    totalEstimatedCostUsd: num(r.totalEstimatedCostUsd),
+  };
+}
+
+export function normalizeRunSummaries(v: unknown): RunSummary[] {
+  return arr(v).map((x) => {
+    const o = obj(x);
+    return {
+      id: toText(o.id),
+      title: toText(o.title),
+      createdAt: toText(o.createdAt),
+      updatedAt: toText(o.updatedAt),
+      mode: o.mode === "tools" ? "tools" : "grounded",
+      status: oneOf(o.status, RUN_STATUSES, "ready"),
+      roundCount: num(o.roundCount),
+      candidateCount: num(o.candidateCount),
+      completedCandidates: num(o.completedCandidates),
+      hasJudge: Boolean(o.hasJudge),
+      hasReactions: Boolean(o.hasReactions),
+      totalEstimatedCostUsd: num(o.totalEstimatedCostUsd),
+    };
+  });
+}
+
+export function normalizeProviders(v: unknown): ProviderStatus[] {
+  return arr(v).map((x) => {
+    const o = obj(x);
+    return {
+      provider: oneOf(o.provider, PROVIDER_IDS, "gemini-native"),
+      configured: Boolean(o.configured),
+      source: oneOf(o.source, ["env", "dotenv", "native", "missing"] as const, "missing"),
+      model: toText(o.model),
+      effort: optStr(o.effort) as ReasoningEffort | undefined,
+      enabled: Boolean(o.enabled),
+    };
+  });
+}
+
+function reactionClass(type: string): string {
+  return type === "CHALLENGE" ? "danger" : type === "EXPLORE" ? "warn" : type === "KEEP" ? "ok" : "info";
+}
+
+export function shortSeatName(label: unknown): string {
+  return toText(label).replace(/^Candidate\s+/i, "Seat ");
 }
 
 export function ordinal(n: number): string {
@@ -827,7 +1095,7 @@ function renderOverview(state: ViewState, nowMs: number): string {
       const justLocked = state.recentlyLockedLabels.has(c.label);
 
       const scorePill = score
-        ? `<span class="pill mono ${jRank === 1 ? "ok" : "info"}">${score.totalScore}/${maxRubricPoints}</span>`
+        ? `<span class="pill mono ${jRank === 1 ? "ok" : "info"}">${esc(num(score.totalScore))}/${maxRubricPoints}</span>`
         : c.status === "failed"
         ? `<span class="pill danger">Failed</span>`
         : `<span class="pill ok">Done</span>`;
@@ -892,7 +1160,7 @@ function renderOverview(state: ViewState, nowMs: number): string {
         const rankCls = `rank-${Math.min(4, rank)}`;
         const tracks = run.rubric
           .map((r) => {
-            const val = cs.scores[r.id] ?? 0;
+            const val = num(cs.scores[r.id]);
             const pct = Math.max(0, Math.min(100, Math.round((val / 5) * 100)));
             return `<div class="rubric-track" title="${esc(r.name)}: ${val}/5"><div class="rubric-fill" style="width:${pct}%"></div></div>`;
           })
@@ -904,7 +1172,7 @@ function renderOverview(state: ViewState, nowMs: number): string {
               <span>${esc(shortSeatName(cs.label))}</span>
             </div>
             ${tracks}
-            <span class="judge-total-cell">${cs.totalScore}/${maxRubricPoints}</span>
+            <span class="judge-total-cell">${esc(num(cs.totalScore))}/${maxRubricPoints}</span>
           </div>
         `;
       })
@@ -1028,12 +1296,10 @@ function renderClaimMap(state: ViewState, deps: ViewDeps): string {
           const rxLines = cm.reactions
             .map((r) => {
               const fromCand = round.candidates.find((c) => c.label === r.fromLabel);
-              const rxCls =
-                r.type === "CHALLENGE" ? "danger" : r.type === "EXPLORE" ? "warn" : r.type === "KEEP" ? "ok" : "info";
               return `
                 <div class="rx-row">
                   <div class="row-left">
-                    <span class="pill mono ${rxCls}">${r.type}</span>
+                    <span class="pill mono ${reactionClass(r.type)}">${esc(r.type)}</span>
                     ${seatIconHtml(run, fromCand, true)}
                     <strong style="font-size:11px">${esc(shortSeatName(r.fromLabel))}</strong>
                   </div>
@@ -1170,7 +1436,7 @@ function renderCandidates(state: ViewState, deps: ViewDeps): string {
           <strong style="font-size:13px">${esc(shortSeatName(active.label))}</strong>
           ${badge ? `<span class="pill ${badge.cls}">${esc(badge.text)}</span>` : ""}
         </div>
-        ${score ? `<span class="pill mono ${rank === 1 ? "ok" : "info"}">${score.totalScore}/${maxPoints}</span>` : ""}
+        ${score ? `<span class="pill mono ${rank === 1 ? "ok" : "info"}">${esc(num(score.totalScore))}/${maxPoints}</span>` : ""}
       </div>
       <div class="row">
         <span class="tiny mono" style="color:var(--fg-2)">${run.revealed ? esc(active.model) : "Blinded seat"}</span>
@@ -1405,8 +1671,43 @@ function renderActionBar(state: ViewState, nowMs: number): string {
   `;
 }
 
-/** Renders the whole side pane as an HTML string. Pure apart from the seat first-seen memo. */
+/**
+ * Renders the whole side pane as an HTML string. Pure apart from the seat first-seen memo.
+ * Never throws: malformed payloads are normalised, and any remaining failure renders a
+ * visible error card instead of leaving the pane blank or stale.
+ */
 export function renderApp(state: ViewState, nowMs: number, deps: ViewDeps = defaultViewDeps): string {
+  try {
+    const view: ViewState = {
+      ...state,
+      activeRun: normalizeRun(state.activeRun),
+      runs: normalizeRunSummaries(state.runs),
+      providers: normalizeProviders(state.providers),
+    };
+    return renderShell(view, nowMs, deps);
+  } catch (err) {
+    return renderErrorCard(err);
+  }
+}
+
+/** Visible fallback when rendering fails, so the pane is never blank or silently stale. */
+export function renderErrorCard(err: unknown, context = "The Arena pane could not render this state."): string {
+  const message = err instanceof Error ? err.message : toText(err);
+  return `
+    <div class="shell">
+      <div class="content">
+        <div class="card error-card" role="alert">
+          <strong>Display error</strong>
+          <div class="muted">${esc(context)} Press Refresh to retry; your run data is unaffected.</div>
+          <pre class="error-detail">${esc(message || "Unknown error")}</pre>
+          <button id="btn-refresh" class="sm">Refresh</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderShell(state: ViewState, nowMs: number, deps: ViewDeps): string {
   let body = "";
   if (state.tab === "overview") body = renderOverview(state, nowMs);
   else if (state.tab === "claims") body = renderClaimMap(state, deps);

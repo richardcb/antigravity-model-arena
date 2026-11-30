@@ -4,11 +4,15 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
-import type { ApiProviderId, ArenaConfig, ArenaRun, CandidateResult, ProviderStatus, RunSummary } from "../shared/types.js";
+import type { ApiProviderId, ArenaConfig, CandidateResult, ProviderStatus } from "../shared/types.js";
 import {
   computeLanePct,
   computeSignature,
   applyDraftInput,
+  normalizeProviders,
+  normalizeRun,
+  normalizeRunSummaries,
+  renderErrorCard,
   createInitialViewState,
   draftConfigPayload,
   draftFromConfig,
@@ -69,7 +73,7 @@ function applyPayload(sc: Record<string, unknown> | undefined) {
   const oldTotalCost = state.activeRun?.totalEstimatedCostUsd ?? 0;
 
   if ("activeRun" in sc) {
-    const nextRun = (sc.activeRun as ArenaRun | null) ?? null;
+    const nextRun = normalizeRun(sc.activeRun);
     const prevRunId = state.activeRun?.id;
     state.activeRun = nextRun;
 
@@ -103,8 +107,8 @@ function applyPayload(sc: Record<string, unknown> | undefined) {
       }
     }
   }
-  if (Array.isArray(sc.runs)) state.runs = sc.runs as RunSummary[];
-  if (Array.isArray(sc.providers)) state.providers = sc.providers as ProviderStatus[];
+  if (Array.isArray(sc.runs)) state.runs = normalizeRunSummaries(sc.runs);
+  if (Array.isArray(sc.providers)) state.providers = normalizeProviders(sc.providers);
   if (sc.config) state.config = sc.config as ArenaConfig;
   if (typeof sc.dotEnvPath === "string") state.dotEnvPath = sc.dotEnvPath;
   // Seed the Settings draft from saved config, but never clobber unsaved edits.
@@ -224,9 +228,17 @@ function render(force = false): boolean {
     // selectionStart throws on checkbox/select elements
   }
 
-  root.innerHTML = renderApp(state, Date.now());
-
-  bindEvents();
+  try {
+    root.innerHTML = renderApp(state, Date.now());
+    bindEvents();
+  } catch (err) {
+    // renderApp never throws, but event binding or a host quirk might: never leave the pane blank.
+    root.innerHTML = renderErrorCard(err);
+    document.getElementById("btn-refresh")?.addEventListener("click", () => {
+      void refreshState(state.activeRun?.id);
+    });
+    return true;
+  }
 
   if (focusId) {
     const el = document.getElementById(focusId) as HTMLInputElement | null;
