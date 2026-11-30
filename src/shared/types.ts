@@ -33,6 +33,12 @@ export interface ArenaConfig {
    * Off by default; with it off, run_python refuses to run there.
    */
   allowUnsandboxedPython?: boolean;
+  /**
+   * Opt-in latency lever: once every other API seat has finished, a seat still
+   * running after this many seconds is stopped so the run can move on without
+   * it. 0 (the default) waits for every seat up to its own deadline.
+   */
+  stragglerGraceSeconds?: number;
 }
 
 export interface ProviderStatus {

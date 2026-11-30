@@ -669,10 +669,28 @@ async function runApiCandidates(opts: {
   const seatDeadlineMs = SEAT_DEADLINE_MS[run.mode] ?? SEAT_DEADLINE_MS.tools;
   const cancelSignal = getRunAbortSignal(run.id);
 
+  // Optional straggler policy: when all but one API seat has settled, give the last
+  // one a grace period and then stop it, instead of holding the run to the slowest seat.
+  const graceMs = Math.max(0, cfg.stragglerGraceSeconds ?? 0) * 1000;
+  const stragglerAborts = new Map<string, AbortController>(
+    apiCandidates.map((c) => [c.label, new AbortController()])
+  );
+  const unsettled = new Set(apiCandidates.map((c) => c.label));
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  const onSeatSettled = (label: string) => {
+    unsettled.delete(label);
+    if (graceMs > 0 && apiCandidates.length >= 3 && unsettled.size === 1 && graceTimer === undefined) {
+      const [last] = unsettled;
+      graceTimer = setTimeout(() => stragglerAborts.get(last)?.abort(new Error("straggler grace elapsed")), graceMs);
+    }
+    if (unsettled.size === 0 && graceTimer !== undefined) clearTimeout(graceTimer);
+  };
+
   await Promise.all(
     apiCandidates.map(async (candidate) => {
       const started = Date.now();
       const deadlineSignal = AbortSignal.timeout(seatDeadlineMs);
+      const stragglerSignal = stragglerAborts.get(candidate.label)!.signal;
       let lastUsage = candidate.usage;
       try {
         const providerCfg = cfg.providers[candidate.provider];
@@ -690,7 +708,7 @@ async function runApiCandidates(opts: {
           outputDir: candidate.outputDir,
           maxToolTurns: cfg.maxToolTurns,
           pythonTimeoutMs: cfg.pythonTimeoutMs,
-          signal: AbortSignal.any([deadlineSignal, cancelSignal]),
+          signal: AbortSignal.any([deadlineSignal, cancelSignal, stragglerSignal]),
           onTurnProgress: (info) => {
             lastUsage = info.usage;
             const curRun = opts.store.loadRun(opts.runId);
@@ -755,12 +773,15 @@ async function runApiCandidates(opts: {
         candidate.usage = lastUsage;
         if (cancelSignal.aborted) {
           candidate.error = "Cancelled.";
+        } else if (stragglerSignal.aborted) {
+          candidate.error = `Stopped: still running ${Math.round(graceMs / 1000)}s after every other seat had finished (stragglerGraceSeconds).`;
         } else if (deadlineSignal.aborted) {
           candidate.error = `Timed out: no answer within the ${Math.round(seatDeadlineMs / 60_000)}-minute seat deadline.`;
         } else {
           candidate.error = err instanceof Error ? err.message : String(err);
         }
       }
+      onSeatSettled(candidate.label);
       // Reload latest run from disk before saving so concurrent updates & onTurnProgress usage are never clobbered
       const latestRun = opts.store.loadRun(opts.runId) ?? run;
       const latestRound = latestRun.rounds[roundIdx];

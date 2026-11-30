@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { saveApiKeys } from "../server/config.js";
+import { saveApiKeys, saveConfig, loadConfig } from "../server/config.js";
 import {
   appendArenaRound,
   buildCandidatePrompts,
@@ -504,6 +504,55 @@ test("a reaction quote that does not appear in the target's answer is flagged as
     assert.equal(updated.rounds[0].claimMap.find((c) => c.quote.includes("audit log"))?.quoteVerbatim, false);
   } finally {
     mock.restore();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("stragglerGraceSeconds stops the last seat once the others are done, and is off by default", async () => {
+  const dataDir = mkTmp("trust-straggler-");
+  const store = new RunStore(dataDir);
+  saveApiKeys(dataDir, { anthropic: "sk-ant-mock", openai: "sk-oai-mock", xai: "sk-xai-mock" });
+  assert.equal(loadConfig(dataDir).stragglerGraceSeconds, 0);
+  const cfg = loadConfig(dataDir);
+  saveConfig(dataDir, { ...cfg, stragglerGraceSeconds: 1, allowUnsandboxedPython: true });
+  // A later partial save (the pane saving a model choice) must not reset opt-in settings.
+  saveConfig(dataDir, { maxToolTurns: 4 });
+  assert.equal(loadConfig(dataDir).stragglerGraceSeconds, 1);
+  assert.equal(loadConfig(dataDir).allowUnsandboxedPython, true);
+  saveConfig(dataDir, { allowUnsandboxedPython: "yes" as unknown as boolean });
+  assert.equal(loadConfig(dataDir).allowUnsandboxedPython, false, "only the literal true opts in");
+  const { run } = await createArenaRun({
+    dataDir,
+    store,
+    title: "Straggler",
+    task: "Recommend a database.",
+    rubric: [{ name: "A", description: "a" }, { name: "B", description: "b" }],
+    providers: ["anthropic", "openai", "xai"],
+    includeNativeGemini: false,
+    runReactions: false,
+  });
+  const orig = globalThis.fetch;
+  globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+    const href = String(url);
+    if (href.includes("api.anthropic.com")) return Promise.resolve(jsonResponse(anthropicText("Use Postgres.")));
+    if (href.includes("api.openai.com")) return Promise.resolve(jsonResponse(openaiText("Use CockroachDB.")));
+    // The xAI seat never answers until it is aborted.
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+    });
+  }) as typeof fetch;
+  try {
+    const started = Date.now();
+    const updated = await executeApiCandidates({ dataDir, store, runId: run.id });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 900 && elapsed < 5_000, `expected about 1s of grace, took ${elapsed}ms`);
+    const xai = updated.rounds[0].candidates.find((c) => c.provider === "xai")!;
+    assert.equal(xai.status, "failed");
+    assert.match(xai.error ?? "", /stragglerGraceSeconds/);
+    assert.equal(updated.rounds[0].candidates.filter((c) => c.status === "completed").length, 2);
+    assert.equal(updated.status, "ready");
+  } finally {
+    globalThis.fetch = orig;
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

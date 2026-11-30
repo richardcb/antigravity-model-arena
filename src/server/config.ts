@@ -35,6 +35,7 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   pythonTimeoutMs: 20_000,
   blindByDefault: true,
   allowUnsandboxedPython: false,
+  stragglerGraceSeconds: 0,
 };
 
 /** Date the price table below was collected from the vendors' public pricing pages. */
@@ -374,8 +375,20 @@ export function sanitizeConfig(raw: unknown, base: ArenaConfig): ArenaConfig {
     pythonTimeoutMs,
     blindByDefault:
       typeof raw.blindByDefault === "boolean" ? raw.blindByDefault : base.blindByDefault,
-    // Strictly opt-in: only the literal boolean true enables it.
-    allowUnsandboxedPython: raw.allowUnsandboxedPython === true,
+    // Strictly opt-in: only the literal boolean true enables it. A partial update that
+    // does not mention the field (e.g. the pane saving models) keeps the current value.
+    allowUnsandboxedPython:
+      raw.allowUnsandboxedPython === undefined
+        ? base.allowUnsandboxedPython === true
+        : raw.allowUnsandboxedPython === true,
+    stragglerGraceSeconds:
+      raw.stragglerGraceSeconds === undefined
+        ? base.stragglerGraceSeconds ?? 0
+        : typeof raw.stragglerGraceSeconds === "number" &&
+          Number.isFinite(raw.stragglerGraceSeconds) &&
+          raw.stragglerGraceSeconds > 0
+        ? Math.min(600, Math.floor(raw.stragglerGraceSeconds))
+        : 0,
   };
 }
 
