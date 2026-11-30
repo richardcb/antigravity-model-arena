@@ -14,6 +14,8 @@ import {
   normalizeOpenAiResponsesFinishReason,
   ProviderRunError,
   RETRY_AFTER_CAP_MS,
+  anthropicAcceptsTemperature,
+  resolveAnthropicReasoningParams,
   fetchWithTransientRetry,
   isModelNotFoundError,
   parseRetryAfterMs,
@@ -756,5 +758,61 @@ test("retry policy (local server): the caller's abort ends a Retry-After wait an
         assert.equal(attempts(), 1);
       }
     );
+  }
+});
+
+test("anthropic effort none: least thinking each model allows, and no temperature where it is rejected", async () => {
+  // Thinking on: unchanged request shape.
+  assert.deepEqual(resolveAnthropicReasoningParams("claude-opus-5-5", "high"), {
+    thinking: { type: "adaptive" },
+    output_config: { effort: "high" },
+  });
+  // Effort "none":
+  assert.deepEqual(resolveAnthropicReasoningParams("claude-sonnet-5-5", "none"), { thinking: { type: "between_tools" } });
+  assert.deepEqual(resolveAnthropicReasoningParams("claude-opus-5-5", "none"), { output_config: { effort: "low" } });
+  assert.deepEqual(resolveAnthropicReasoningParams("claude-fable-5-2", "none"), { output_config: { effort: "low" } });
+  assert.deepEqual(resolveAnthropicReasoningParams("claude-opus-5", "none"), { thinking: { type: "disabled" } });
+  assert.deepEqual(resolveAnthropicReasoningParams("claude-sonnet-5", "none"), { thinking: { type: "disabled" } });
+  assert.deepEqual(resolveAnthropicReasoningParams("claude-haiku-5-5", "none"), { thinking: { type: "disabled" } });
+  assert.deepEqual(resolveAnthropicReasoningParams("claude-opus-4-8", "none"), {});
+  assert.deepEqual(resolveAnthropicReasoningParams("claude-sonnet-4-6", "none"), {});
+  assert.deepEqual(resolveAnthropicReasoningParams("claude-opus-6", "none"), { output_config: { effort: "low" } });
+
+  for (const m of ["claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-fable-5-2", "claude-haiku-5-5", "claude-sonnet-5", "some-unknown-model"]) {
+    assert.equal(anthropicAcceptsTemperature(m), false, m);
+  }
+  for (const m of ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5", "claude-sonnet-4-5-20250929", "claude-3-7-sonnet-latest"]) {
+    assert.equal(anthropicAcceptsTemperature(m), true, m);
+  }
+
+  const env = withEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return json(textTurn("anthropic", '{"reactions":[]}'));
+    }) as typeof fetch;
+    for (const model of ["claude-sonnet-5-5", "claude-sonnet-4-6"]) {
+      await runProviderCompletion({
+        dataDir: env.dataDir,
+        provider: "anthropic",
+        model,
+        effort: "none",
+        temperature: 0.2,
+        systemPrompt: "sys",
+        userPrompt: "react",
+        maxTokens: 4096,
+        jsonMode: true,
+      });
+    }
+    assert.deepEqual(bodies[0].thinking, { type: "between_tools" }, "peer reactions on Sonnet 5.5 turn thinking off");
+    assert.equal(bodies[0].output_config, undefined);
+    assert.equal(bodies[0].temperature, undefined, "Sonnet 5.5 rejects temperature");
+    assert.equal(bodies[1].thinking, undefined);
+    assert.equal(bodies[1].temperature, 0.2, "older models still get the configured temperature");
+  } finally {
+    globalThis.fetch = origFetch;
+    env.cleanup();
   }
 });

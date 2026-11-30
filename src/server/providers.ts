@@ -1765,6 +1765,59 @@ export function prepareAnthropicTurnMessages(
   });
 }
 
+/**
+ * Anthropic request fields for a reasoning effort. Effort "none" means "as
+ * little thinking as the model allows", which differs per model (per the
+ * claude-api reference, models table as of 2026-11):
+ * - claude-sonnet-5-5: omitting `thinking` runs adaptive thinking and
+ *   {type: "disabled"} is a 400; {type: "between_tools"} (no other thinking
+ *   field, default effort high) turns thinking off.
+ * - claude-opus-5-5, Fable, Mythos: thinking cannot be disabled (disabled is a
+ *   400); lowest is effort "low" (thinking omitted = adaptive).
+ * - claude-opus-5, claude-sonnet-5, claude-haiku-5-5: thinking is on by default;
+ *   {type: "disabled"} is accepted at their default effort.
+ * - Opus 4.8 / 4.7 and older: omitting `thinking` already means no thinking.
+ * - Unknown newer models: effort "low" only (never a value that might 400).
+ */
+export function resolveAnthropicReasoningParams(
+  model: string,
+  effort: ReasoningEffort
+): { thinking?: Record<string, unknown>; output_config?: Record<string, unknown> } {
+  if (effort !== "none") {
+    return { thinking: { type: "adaptive" }, output_config: { effort } };
+  }
+  const m = stripSnapshotSuffix(model);
+  if (m === "claude-sonnet-5-5") return { thinking: { type: "between_tools" } };
+  if (m === "claude-opus-5" || m === "claude-sonnet-5" || m === "claude-haiku-5-5") {
+    return { thinking: { type: "disabled" } };
+  }
+  if (/^claude-(fable|mythos)-/.test(m) || m === "claude-opus-5-5") {
+    return { output_config: { effort: "low" } };
+  }
+  const gen = /^claude-(?:opus|sonnet|haiku)-(\d+)/.exec(m);
+  if (gen && Number(gen[1]) >= 5) return { output_config: { effort: "low" } };
+  return {};
+}
+
+/**
+ * Whether an Anthropic model accepts `temperature`. Per the claude-api
+ * reference it is a 400 on Fable / Mythos, Opus 5.5 / 5 / 4.8 / 4.7 and
+ * Sonnet 5, and non-default values are a 400 on Sonnet 5.5 and Haiku 5.5;
+ * Opus/Sonnet 4.6, Haiku 4.5 and older accept it. Unknown models: not sent.
+ */
+export function anthropicAcceptsTemperature(model: string): boolean {
+  const m = stripSnapshotSuffix(model);
+  if (/^claude-(fable|mythos)-/.test(m)) return false;
+  const tiered = /^claude-(?:opus|sonnet|haiku)-(\d+)(?:-(\d+))?/.exec(m);
+  if (tiered) {
+    const major = Number(tiered[1]);
+    const minor = tiered[2] === undefined ? 0 : Number(tiered[2]);
+    if (major >= 5) return false;
+    return !(major === 4 && minor >= 7);
+  }
+  return /^claude-(2|3|instant)/.test(m);
+}
+
 function streamTurnFlags(t: ProviderTurnResponse<unknown>): Partial<TurnMetric> {
   return {
     ...(t.streamed ? { streamed: true } : {}),
@@ -1816,10 +1869,8 @@ async function runAnthropic(
         : [{ type: "text", text: req.systemPrompt, cache_control: { type: "ephemeral" } }],
       messages: prepareAnthropicTurnMessages(messages, toolsDisabled),
     };
-    if (effort !== "none") {
-      body.thinking = { type: "adaptive" };
-      body.output_config = { effort };
-    } else if (typeof req.temperature === "number") {
+    Object.assign(body, resolveAnthropicReasoningParams(model, effort));
+    if (effort === "none" && typeof req.temperature === "number" && anthropicAcceptsTemperature(model)) {
       body.temperature = req.temperature;
     }
     if (cachedTools) {
