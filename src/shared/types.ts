@@ -10,6 +10,17 @@ export type ClaimGroupBucket = "Contested" | "Open" | "Pivotal" | "Kept";
 
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
+/**
+ * Provider-neutral reason a model turn ended (the raw vendor value stays in `stopReason`):
+ * - "stop": finished normally
+ * - "length": cut off at the output-token limit (or, with `partial`, cut off by a deadline/cancel)
+ * - "tool_use": the turn ended to call tools
+ * - "blocked": refused or filtered by the vendor's safety systems
+ * - "malformed": the vendor reported a malformed tool call
+ * - "other": anything else
+ */
+export type FinishReason = "stop" | "length" | "tool_use" | "blocked" | "malformed" | "other";
+
 export interface ProviderConfig {
   model: string;
   effort: ReasoningEffort;
@@ -80,6 +91,8 @@ export interface TurnMetric {
   toolCalls: number;
   toolsDisabled: boolean;
   stopReason?: string;
+  /** Normalised finish reason for this turn. */
+  finishReason?: FinishReason;
 }
 
 export interface CandidateResult {

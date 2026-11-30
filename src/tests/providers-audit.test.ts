@@ -1,0 +1,337 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { saveApiKeys } from "../server/config.js";
+import {
+  TRUNCATED_TOOL_CALL_MESSAGE,
+  normalizeAnthropicFinishReason,
+  normalizeChatCompletionsFinishReason,
+  normalizeGeminiFinishReason,
+  normalizeOpenAiResponsesFinishReason,
+  runProviderCompletion,
+} from "../server/providers.js";
+import type { ApiProviderId } from "../shared/types.js";
+
+// Every request in this file is answered by a mocked fetch: no live vendor calls.
+// Streaming is switched off here so request counts stay deterministic; the
+// streaming path has its own test file.
+process.env.ARENA_DISABLE_STREAMING = "1";
+
+function mkTmp(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
+
+const MODELS: Record<ApiProviderId, string> = {
+  anthropic: "claude-opus-5-5",
+  openai: "gpt-6.2-sol",
+  xai: "grok-4.7",
+  gemini: "gemini-4-neon",
+};
+
+function withEnv(): { dataDir: string; ws: string; out: string; cleanup: () => void } {
+  const dataDir = mkTmp("arena-audit-data-");
+  const ws = mkTmp("arena-audit-ws-");
+  const out = mkTmp("arena-audit-out-");
+  fs.writeFileSync(path.join(ws, "note.txt"), "hello", "utf8");
+  saveApiKeys(dataDir, {
+    anthropic: "sk-ant-mock",
+    openai: "sk-oai-mock",
+    xai: "sk-xai-mock",
+    gemini: "gem-mock",
+  });
+  return {
+    dataDir,
+    ws,
+    out,
+    cleanup: () => {
+      for (const d of [dataDir, ws, out]) fs.rmSync(d, { recursive: true, force: true });
+    },
+  };
+}
+
+/** A tool-call turn for `provider`, optionally carrying a given raw finish signal. */
+function toolCallTurn(provider: ApiProviderId, opts: { finish?: string; rawArgs?: string } = {}): unknown {
+  const argsObj = { path: "note.txt" };
+  const rawArgs = opts.rawArgs ?? JSON.stringify(argsObj);
+  if (provider === "anthropic") {
+    return {
+      content: [{ type: "tool_use", id: "tu_1", name: "read_file", input: argsObj }],
+      stop_reason: opts.finish ?? "tool_use",
+      usage: { input_tokens: 10, output_tokens: 10 },
+    };
+  }
+  if (provider === "openai") {
+    return {
+      id: "resp_1",
+      status: opts.finish ? "incomplete" : "completed",
+      ...(opts.finish ? { incomplete_details: { reason: opts.finish } } : {}),
+      output: [{ type: "function_call", call_id: "fc_1", name: "read_file", arguments: rawArgs }],
+      usage: { input_tokens: 10, output_tokens: 10 },
+    };
+  }
+  if (provider === "xai") {
+    return {
+      choices: [
+        {
+          finish_reason: opts.finish ?? "tool_calls",
+          message: {
+            content: null,
+            tool_calls: [{ id: "tc_1", type: "function", function: { name: "read_file", arguments: rawArgs } }],
+          },
+        },
+      ],
+      usage: { prompt_tokens: 10, completion_tokens: 10 },
+    };
+  }
+  return {
+    candidates: [
+      {
+        finishReason: opts.finish ?? "STOP",
+        content: { parts: [{ functionCall: { name: "read_file", args: argsObj } }] },
+      },
+    ],
+    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10 },
+  };
+}
+
+function textTurn(provider: ApiProviderId, text: string): unknown {
+  if (provider === "anthropic") {
+    return { content: [{ type: "text", text }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } };
+  }
+  if (provider === "openai") {
+    return {
+      id: "resp_2",
+      status: "completed",
+      output: [{ type: "message", content: [{ type: "output_text", text }] }],
+      usage: { input_tokens: 10, output_tokens: 10 },
+    };
+  }
+  if (provider === "xai") {
+    return { choices: [{ finish_reason: "stop", message: { content: text } }], usage: { prompt_tokens: 10, completion_tokens: 10 } };
+  }
+  return {
+    candidates: [{ finishReason: "STOP", content: { parts: [{ text }] } }],
+    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10 },
+  };
+}
+
+/** Extracts the tool result text the harness sent back on the second request. */
+function sentToolResult(provider: ApiProviderId, body: Record<string, unknown>): string {
+  if (provider === "anthropic") {
+    const msgs = body.messages as Array<{ role: string; content: Array<{ content?: string }> }>;
+    return String(msgs[msgs.length - 1].content[0].content ?? "");
+  }
+  if (provider === "openai") {
+    return String((body.input as Array<{ output?: string }>)[0].output ?? "");
+  }
+  if (provider === "xai") {
+    const msgs = body.messages as Array<{ role: string; content?: string }>;
+    return String(msgs.find((m) => m.role === "tool")?.content ?? "");
+  }
+  const contents = body.contents as Array<{ parts: Array<{ functionResponse?: { response?: { output?: string } } }> }>;
+  return String(contents[contents.length - 1].parts[0].functionResponse?.response?.output ?? "");
+}
+
+test("finish reasons: vendor stop reasons normalise to stop/length/tool_use/blocked/malformed/other", () => {
+  assert.equal(normalizeAnthropicFinishReason("end_turn"), "stop");
+  assert.equal(normalizeAnthropicFinishReason(undefined), "stop");
+  assert.equal(normalizeAnthropicFinishReason("max_tokens"), "length");
+  assert.equal(normalizeAnthropicFinishReason("refusal"), "blocked");
+  assert.equal(normalizeAnthropicFinishReason("tool_use"), "tool_use");
+  assert.equal(normalizeAnthropicFinishReason("pause_turn"), "other");
+
+  assert.equal(normalizeOpenAiResponsesFinishReason("completed", undefined), "stop");
+  assert.equal(normalizeOpenAiResponsesFinishReason("incomplete", "max_output_tokens"), "length");
+  assert.equal(normalizeOpenAiResponsesFinishReason("incomplete", "content_filter"), "blocked");
+  assert.equal(normalizeOpenAiResponsesFinishReason("incomplete", "something_new"), "other");
+
+  assert.equal(normalizeChatCompletionsFinishReason("stop"), "stop");
+  assert.equal(normalizeChatCompletionsFinishReason("length"), "length");
+  assert.equal(normalizeChatCompletionsFinishReason("content_filter"), "blocked");
+  assert.equal(normalizeChatCompletionsFinishReason("tool_calls"), "tool_use");
+
+  assert.equal(normalizeGeminiFinishReason("STOP"), "stop");
+  assert.equal(normalizeGeminiFinishReason("MAX_TOKENS"), "length");
+  for (const r of ["SAFETY", "RECITATION", "PROHIBITED_CONTENT"]) {
+    assert.equal(normalizeGeminiFinishReason(r), "blocked");
+  }
+  assert.equal(normalizeGeminiFinishReason("MALFORMED_FUNCTION_CALL"), "malformed");
+  assert.equal(normalizeGeminiFinishReason(undefined, "SAFETY"), "blocked");
+  assert.equal(normalizeGeminiFinishReason("OTHER"), "other");
+});
+
+test("finish reasons: each provider reports the normalised finish reason of its final turn, keeping raw stopReason", async () => {
+  const env = withEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    const cases: Array<{ provider: ApiProviderId; body: unknown; raw: string; expected: string }> = [
+      {
+        provider: "anthropic",
+        body: { content: [], stop_reason: "refusal", usage: { input_tokens: 5, output_tokens: 0 } },
+        raw: "refusal",
+        expected: "blocked",
+      },
+      {
+        provider: "openai",
+        body: {
+          id: "r",
+          status: "incomplete",
+          incomplete_details: { reason: "max_output_tokens" },
+          output: [{ type: "message", content: [{ type: "output_text", text: "half" }] }],
+          usage: { input_tokens: 5, output_tokens: 5 },
+        },
+        raw: "max_output_tokens",
+        expected: "length",
+      },
+      {
+        provider: "xai",
+        body: { choices: [{ finish_reason: "content_filter", message: { content: "" } }], usage: { prompt_tokens: 5, completion_tokens: 0 } },
+        raw: "content_filter",
+        expected: "blocked",
+      },
+      {
+        provider: "gemini",
+        body: { candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: "half" }] } }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 5 } },
+        raw: "MAX_TOKENS",
+        expected: "length",
+      },
+    ];
+    for (const c of cases) {
+      globalThis.fetch = (async () => json(c.body)) as typeof fetch;
+      const res = await runProviderCompletion({
+        dataDir: env.dataDir,
+        provider: c.provider,
+        model: MODELS[c.provider],
+        effort: "low",
+        systemPrompt: "sys",
+        userPrompt: "hi",
+        toolsEnabled: false,
+      });
+      assert.equal(res.stopReason, c.raw, `${c.provider} raw stopReason`);
+      assert.equal(res.finishReason, c.expected, `${c.provider} finishReason`);
+      assert.equal(res.turnMetrics[0].finishReason, c.expected, `${c.provider} turn metric finishReason`);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    env.cleanup();
+  }
+});
+
+test("finish reasons: tool calls from a response cut off at the token limit are never executed", async () => {
+  const env = withEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    const lengthSignal: Record<ApiProviderId, string> = {
+      anthropic: "max_tokens",
+      openai: "max_output_tokens",
+      xai: "length",
+      gemini: "MAX_TOKENS",
+    };
+    for (const provider of Object.keys(MODELS) as ApiProviderId[]) {
+      const bodies: Array<Record<string, unknown>> = [];
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return json(
+          bodies.length === 1
+            ? toolCallTurn(provider, { finish: lengthSignal[provider] })
+            : textTurn(provider, "Final.")
+        );
+      }) as typeof fetch;
+
+      const res = await runProviderCompletion({
+        dataDir: env.dataDir,
+        provider,
+        model: MODELS[provider],
+        effort: "low",
+        systemPrompt: "sys",
+        userPrompt: "read note.txt",
+        toolsEnabled: true,
+        workspacePath: env.ws,
+        outputDir: env.out,
+        maxToolTurns: 3,
+      });
+
+      assert.equal(bodies.length, 2, `${provider}: one cut-off turn then the final turn`);
+      assert.equal(res.text, "Final.");
+      assert.equal(res.toolTrace.length, 1);
+      assert.equal(res.toolTrace[0].ok, false, `${provider}: cut-off call must be reported as not run`);
+      assert.match(res.toolTrace[0].error ?? "", /cut off/);
+      const sent = sentToolResult(provider, bodies[1]);
+      assert.equal(sent, TRUNCATED_TOOL_CALL_MESSAGE, `${provider}: model is told to resend a shorter call`);
+      assert.ok(!sent.includes("hello"), `${provider}: the file must not have been read`);
+      assert.equal(res.turnMetrics[0].finishReason, "length");
+      assert.equal(res.finishReason, "stop");
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    env.cleanup();
+  }
+});
+
+test("finish reasons: Gemini MALFORMED_FUNCTION_CALL retries the turn once, then gives up", async () => {
+  const env = withEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    const malformed = {
+      candidates: [{ finishReason: "MALFORMED_FUNCTION_CALL", content: { parts: [] } }],
+      usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 7 },
+    };
+
+    // Tools mode: malformed, then a good call on the retry, then the answer.
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      if (calls === 1) return json(malformed);
+      if (calls === 2) return json(toolCallTurn("gemini"));
+      return json(textTurn("gemini", "Recovered."));
+    }) as typeof fetch;
+    const res = await runProviderCompletion({
+      dataDir: env.dataDir,
+      provider: "gemini",
+      model: MODELS.gemini,
+      effort: "low",
+      systemPrompt: "sys",
+      userPrompt: "read note.txt",
+      toolsEnabled: true,
+      workspacePath: env.ws,
+      outputDir: env.out,
+      maxToolTurns: 3,
+    });
+    assert.equal(calls, 3);
+    assert.equal(res.text, "Recovered.");
+    assert.equal(res.toolTrace.length, 1);
+    assert.equal(res.toolTrace[0].ok, true);
+    // The failed attempt's tokens are counted, both in the turn and the total.
+    assert.equal(res.turnMetrics[0].inputTokens, 110);
+    assert.equal(res.usage.inputTokens, 120);
+
+    // Malformed twice: one retry only, then the result reports "malformed".
+    calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return json(malformed);
+    }) as typeof fetch;
+    const gaveUp = await runProviderCompletion({
+      dataDir: env.dataDir,
+      provider: "gemini",
+      model: MODELS.gemini,
+      effort: "low",
+      systemPrompt: "sys",
+      userPrompt: "hi",
+      toolsEnabled: false,
+    });
+    assert.equal(calls, 2);
+    assert.equal(gaveUp.finishReason, "malformed");
+    assert.equal(gaveUp.stopReason, "MALFORMED_FUNCTION_CALL");
+    assert.equal(gaveUp.usage.inputTokens, 200);
+  } finally {
+    globalThis.fetch = origFetch;
+    env.cleanup();
+  }
+});

@@ -4,8 +4,18 @@ import {
   compactMiddle,
   executeCandidateTool,
   type CandidateToolDefinition,
+  type ExecuteCandidateToolResult,
 } from "./workspace-tools.js";
-import type { ApiProviderId, ReasoningEffort, TokenUsage, ToolTraceEntry, TurnMetric } from "../shared/types.js";
+import type {
+  ApiProviderId,
+  FinishReason,
+  ReasoningEffort,
+  TokenUsage,
+  ToolTraceEntry,
+  TurnMetric,
+} from "../shared/types.js";
+
+export type { FinishReason } from "../shared/types.js";
 
 export interface CompletionRequest {
   dataDir: string;
@@ -38,7 +48,10 @@ export interface CompletionResult {
   usage: TokenUsage;
   toolTrace: ToolTraceEntry[];
   turnMetrics: TurnMetric[];
+  /** Raw vendor stop reason of the final turn (orchestration reads this). */
   stopReason?: string;
+  /** Normalised finish reason of the final turn. */
+  finishReason: FinishReason;
   durationMs: number;
 }
 
@@ -481,6 +494,119 @@ export function makeToolTraceEntry(
   return entry;
 }
 
+/** Anthropic Messages `stop_reason` -> normalised finish reason. */
+export function normalizeAnthropicFinishReason(raw: string | null | undefined): FinishReason {
+  switch (raw) {
+    case undefined:
+    case null:
+    case "end_turn":
+    case "stop_sequence":
+      return "stop";
+    case "max_tokens":
+    case "model_context_window_exceeded":
+      return "length";
+    case "tool_use":
+      return "tool_use";
+    case "refusal":
+      return "blocked";
+    default:
+      return "other";
+  }
+}
+
+/** OpenAI Responses `status` + `incomplete_details.reason` -> normalised finish reason. */
+export function normalizeOpenAiResponsesFinishReason(
+  status: string | null | undefined,
+  incompleteReason: string | null | undefined
+): FinishReason {
+  if (status === "incomplete") {
+    if (incompleteReason === "max_output_tokens") return "length";
+    if (incompleteReason === "content_filter") return "blocked";
+    return "other";
+  }
+  if (status === undefined || status === null || status === "completed") return "stop";
+  return "other";
+}
+
+/** Chat Completions (xAI) `finish_reason` -> normalised finish reason. */
+export function normalizeChatCompletionsFinishReason(raw: string | null | undefined): FinishReason {
+  switch (raw) {
+    case undefined:
+    case null:
+    case "stop":
+    case "end_turn":
+      return "stop";
+    case "length":
+    case "max_tokens":
+      return "length";
+    case "tool_calls":
+    case "function_call":
+      return "tool_use";
+    case "content_filter":
+      return "blocked";
+    default:
+      return "other";
+  }
+}
+
+const GEMINI_BLOCKED_FINISH_REASONS = new Set([
+  "SAFETY",
+  "RECITATION",
+  "PROHIBITED_CONTENT",
+  "BLOCKLIST",
+  "SPII",
+  "IMAGE_SAFETY",
+]);
+
+/** Gemini `finishReason` (and prompt-level `blockReason`) -> normalised finish reason. */
+export function normalizeGeminiFinishReason(
+  raw: string | null | undefined,
+  promptBlockReason?: string | null
+): FinishReason {
+  if (!raw && promptBlockReason) return "blocked";
+  if (raw === undefined || raw === null || raw === "STOP") return "stop";
+  if (raw === "MAX_TOKENS") return "length";
+  if (GEMINI_BLOCKED_FINISH_REASONS.has(raw)) return "blocked";
+  if (raw === "MALFORMED_FUNCTION_CALL") return "malformed";
+  return "other";
+}
+
+/** A turn that ended normally but carries tool calls is a tool-use turn. */
+function withToolUse(finish: FinishReason, hasToolCalls: boolean): FinishReason {
+  return hasToolCalls && finish === "stop" ? "tool_use" : finish;
+}
+
+export const TRUNCATED_TOOL_CALL_MESSAGE =
+  "This tool call was not run: your response hit the output-token limit, so the call's arguments were cut off. Resend a shorter call (for example less code or a smaller request).";
+
+export interface ProviderToolCallOutcome {
+  exec: ExecuteCandidateToolResult;
+  /** False when the harness refused the call without running it. */
+  executed: boolean;
+}
+
+/**
+ * Runs one model-requested tool call, or refuses it without running it when
+ * the turn was cut off at the output-token limit (its arguments are incomplete).
+ */
+export async function runProviderToolCall(
+  req: CompletionRequest,
+  call: { name: string; args: Record<string, unknown> },
+  opts: { truncated: boolean }
+): Promise<ProviderToolCallOutcome> {
+  if (opts.truncated) {
+    return { exec: { ok: false, output: TRUNCATED_TOOL_CALL_MESSAGE }, executed: false };
+  }
+  const exec = await executeCandidateTool({
+    toolName: call.name,
+    args: call.args,
+    workspacePath: req.workspacePath ?? null,
+    outputDir: requireToolOutputDir(req),
+    pythonTimeoutMs: req.pythonTimeoutMs ?? 20_000,
+  });
+  return { exec, executed: true };
+}
+
 export const DEFAULT_MAX_TOOL_TURNS = 4;
 
 const TOOL_LIMIT_WRAPUP_PROMPT =
@@ -744,6 +870,7 @@ async function runAnthropic(
   const uncachedTools = req.toolsEnabled ? toAnthropicTools(CANDIDATE_TOOL_DEFINITIONS, false) : undefined;
   let finalText = "";
   let finalStopReason: string | undefined;
+  let finalFinishReason: FinishReason = "stop";
   let hasSuccessfulPython = false;
   let effectiveMaxTurns = maxTurns;
   let recoveryGranted = false;
@@ -833,6 +960,8 @@ async function runAnthropic(
     const textParts = blocks.filter((b) => b.type === "text" && b.text).map((b) => b.text!);
     const turnText = textParts.join("\n\n");
     const toolUses = blocks.filter((b) => b.type === "tool_use");
+    const finishReason = withToolUse(normalizeAnthropicFinishReason(stopReason), toolUses.length > 0);
+    finalFinishReason = finishReason;
 
     if (!toolUses.length || !req.toolsEnabled || turn >= effectiveMaxTurns) {
       finalText = turnText;
@@ -847,6 +976,7 @@ async function runAnthropic(
         toolCalls: 0,
         toolsDisabled,
         ...(stopReason ? { stopReason } : {}),
+        finishReason,
       });
       break;
     }
@@ -857,17 +987,16 @@ async function runAnthropic(
     for (const tu of toolUses) {
       const tStart = Date.now();
       const args = (tu.input ?? {}) as Record<string, unknown>;
-      const exec = await executeCandidateTool({
-        toolName: tu.name ?? "",
-        args,
-        workspacePath: req.workspacePath ?? null,
-        outputDir: requireToolOutputDir(req),
-        pythonTimeoutMs: req.pythonTimeoutMs ?? 20_000,
-      });
-      if (tu.name === "run_python" && exec.ok) {
+      const { exec, executed } = await runProviderToolCall(
+        req,
+        { name: tu.name ?? "", args },
+        { truncated: finishReason === "length" }
+      );
+      if (executed && tu.name === "run_python" && exec.ok) {
         hasSuccessfulPython = true;
       }
       if (
+        executed &&
         shouldGrantToolRecoveryTurn({
           toolName: tu.name ?? "",
           ok: exec.ok,
@@ -914,6 +1043,7 @@ async function runAnthropic(
       toolCalls: toolUses.length,
       toolsDisabled,
       ...(stopReason ? { stopReason } : {}),
+      finishReason,
     });
     req.onTurnProgress?.({
       modelUsed: model,
@@ -931,6 +1061,7 @@ async function runAnthropic(
     toolTrace,
     turnMetrics,
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
+    finishReason: finalFinishReason,
     durationMs: Date.now() - started,
   };
 }
@@ -955,6 +1086,7 @@ async function runOpenAiResponses(
   let nextInput: unknown = req.userPrompt;
   let finalText = "";
   let finalStopReason: string | undefined;
+  let finalFinishReason: FinishReason = "stop";
   let hasSuccessfulPython = false;
   let effectiveMaxTurns = maxTurns;
   let recoveryGranted = false;
@@ -1087,6 +1219,11 @@ async function runOpenAiResponses(
     const turnText = textChunks.length ? textChunks.join("\n\n") : data.output_text ?? "";
 
     const fnCalls = outputs.filter((item) => item.type === "function_call");
+    const finishReason = withToolUse(
+      normalizeOpenAiResponsesFinishReason(data.status, data.incomplete_details?.reason),
+      fnCalls.length > 0
+    );
+    finalFinishReason = finishReason;
     if (!fnCalls.length || !req.toolsEnabled || turn >= effectiveMaxTurns) {
       finalText = turnText;
       turnMetrics.push({
@@ -1100,6 +1237,7 @@ async function runOpenAiResponses(
         toolCalls: 0,
         toolsDisabled,
         ...(stopReason ? { stopReason } : {}),
+        finishReason,
       });
       break;
     }
@@ -1114,17 +1252,16 @@ async function runOpenAiResponses(
       } catch {
         parsedArgs = {};
       }
-      const exec = await executeCandidateTool({
-        toolName: fc.name ?? "",
-        args: parsedArgs,
-        workspacePath: req.workspacePath ?? null,
-        outputDir: requireToolOutputDir(req),
-        pythonTimeoutMs: req.pythonTimeoutMs ?? 20_000,
-      });
-      if (fc.name === "run_python" && exec.ok) {
+      const { exec, executed } = await runProviderToolCall(
+        req,
+        { name: fc.name ?? "", args: parsedArgs },
+        { truncated: finishReason === "length" }
+      );
+      if (executed && fc.name === "run_python" && exec.ok) {
         hasSuccessfulPython = true;
       }
       if (
+        executed &&
         shouldGrantToolRecoveryTurn({
           toolName: fc.name ?? "",
           ok: exec.ok,
@@ -1157,6 +1294,7 @@ async function runOpenAiResponses(
       toolCalls: fnCalls.length,
       toolsDisabled,
       ...(stopReason ? { stopReason } : {}),
+      finishReason,
     });
     req.onTurnProgress?.({
       modelUsed: model,
@@ -1174,6 +1312,7 @@ async function runOpenAiResponses(
     toolTrace,
     turnMetrics,
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
+    finishReason: finalFinishReason,
     durationMs: Date.now() - started,
   };
 }
@@ -1198,6 +1337,7 @@ async function runOpenAiCompatible(
   const tools = req.toolsEnabled ? toOpenAiTools(CANDIDATE_TOOL_DEFINITIONS) : undefined;
   let finalText = "";
   let finalStopReason: string | undefined;
+  let finalFinishReason: FinishReason = "stop";
   let hasSuccessfulPython = false;
   let effectiveMaxTurns = maxTurns;
   let recoveryGranted = false;
@@ -1308,6 +1448,8 @@ async function runOpenAiCompatible(
     const turnText = typeof msg?.content === "string" ? msg.content : "";
 
     const toolCalls = msg?.tool_calls ?? [];
+    const turnFinishReason = withToolUse(normalizeChatCompletionsFinishReason(stopReason), toolCalls.length > 0);
+    finalFinishReason = turnFinishReason;
     if (!toolCalls.length || !req.toolsEnabled || turn >= effectiveMaxTurns) {
       finalText = turnText;
       turnMetrics.push({
@@ -1321,6 +1463,7 @@ async function runOpenAiCompatible(
         toolCalls: 0,
         toolsDisabled,
         ...(stopReason ? { stopReason } : {}),
+        finishReason: turnFinishReason,
       });
       break;
     }
@@ -1339,17 +1482,16 @@ async function runOpenAiCompatible(
       } catch {
         parsedArgs = {};
       }
-      const exec = await executeCandidateTool({
-        toolName: tc.function.name,
-        args: parsedArgs,
-        workspacePath: req.workspacePath ?? null,
-        outputDir: requireToolOutputDir(req),
-        pythonTimeoutMs: req.pythonTimeoutMs ?? 20_000,
-      });
-      if (tc.function.name === "run_python" && exec.ok) {
+      const { exec, executed } = await runProviderToolCall(
+        req,
+        { name: tc.function.name, args: parsedArgs },
+        { truncated: turnFinishReason === "length" }
+      );
+      if (executed && tc.function.name === "run_python" && exec.ok) {
         hasSuccessfulPython = true;
       }
       if (
+        executed &&
         shouldGrantToolRecoveryTurn({
           toolName: tc.function.name,
           ok: exec.ok,
@@ -1381,6 +1523,7 @@ async function runOpenAiCompatible(
       toolCalls: toolCalls.length,
       toolsDisabled,
       ...(stopReason ? { stopReason } : {}),
+      finishReason: turnFinishReason,
     });
     req.onTurnProgress?.({
       modelUsed: model,
@@ -1398,6 +1541,7 @@ async function runOpenAiCompatible(
     toolTrace,
     turnMetrics,
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
+    finishReason: finalFinishReason,
     durationMs: Date.now() - started,
   };
 }
@@ -1410,6 +1554,43 @@ async function runOpenAiCompatible(
 export function filterGeminiToolTurnParts<T extends Record<string, unknown>>(parts: T[]): T[] {
   const kept = parts.filter((p) => Boolean(p.functionCall || p.thought || p.thoughtSignature));
   return kept.length ? kept : parts;
+}
+
+interface GeminiResponse {
+  candidates?: Array<{
+    finishReason?: string;
+    content?: {
+      role?: string;
+      parts?: Array<{
+        text?: string;
+        thought?: boolean;
+        functionCall?: { name: string; args?: Record<string, unknown> };
+        [k: string]: unknown;
+      }>;
+    };
+  }>;
+  promptFeedback?: { blockReason?: string };
+  usageMetadata?: {
+    promptTokenCount?: number;
+    cachedContentTokenCount?: number;
+    candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
+  };
+}
+
+function geminiTurnUsage(model: string, data: GeminiResponse) {
+  const inputTokens = data.usageMetadata?.promptTokenCount ?? 0;
+  const cachedTokens = data.usageMetadata?.cachedContentTokenCount ?? 0;
+  const thoughtsTokens = data.usageMetadata?.thoughtsTokenCount ?? 0;
+  const outputTokens = (data.usageMetadata?.candidatesTokenCount ?? 0) + thoughtsTokens;
+  const effectiveIn = effectiveInputTokens(model, "gemini", Math.max(0, inputTokens - cachedTokens), cachedTokens);
+  return {
+    inputTokens,
+    cachedTokens,
+    thoughtsTokens,
+    outputTokens,
+    costUsd: estimateCostUsd(model, effectiveIn, outputTokens),
+  };
 }
 
 function toGeminiTools(defs: CandidateToolDefinition[]) {
@@ -1445,6 +1626,7 @@ async function runGemini(
   let useThinkingConfig = baseEffort !== "none";
   let finalText = "";
   let finalStopReason: string | undefined;
+  let finalFinishReason: FinishReason = "stop";
   let hasSuccessfulPython = false;
   let effectiveMaxTurns = maxTurns;
   let recoveryGranted = false;
@@ -1498,95 +1680,98 @@ async function runGemini(
       }
     }
 
-    let res = await fetchWithTransientRetry(
-      url,
-      () => ({
-        method: "POST",
-        headers: authHeaders("gemini", apiKey),
-        body: JSON.stringify(buildBody(useThinkingConfig)),
-      }),
-      {
-        provider: "gemini",
-        timeoutMs: 240_000,
-        signal: req.signal,
-      }
-    );
+    const fetchTurn = async (): Promise<GeminiResponse> => {
+      let res = await fetchWithTransientRetry(
+        url,
+        () => ({
+          method: "POST",
+          headers: authHeaders("gemini", apiKey),
+          body: JSON.stringify(buildBody(useThinkingConfig)),
+        }),
+        {
+          provider: "gemini",
+          timeoutMs: 240_000,
+          signal: req.signal,
+        }
+      );
 
-    // If a specific Gemini model rejects thinkingLevel, retry seamlessly without thinkingConfig
-    if (!res.ok && useThinkingConfig && res.status === 400) {
-      const errPeek = await res.text().catch(() => "");
-      if (errPeek.toLowerCase().includes("thinking")) {
-        useThinkingConfig = false;
-        res = await fetchWithTransientRetry(
-          url,
-          () => ({
-            method: "POST",
-            headers: authHeaders("gemini", apiKey),
-            body: JSON.stringify(buildBody(false)),
-          }),
-          {
-            provider: "gemini",
-            timeoutMs: 240_000,
-            signal: req.signal,
-          }
-        );
-      } else {
-        const err = new Error(`gemini HTTP 400: ${errPeek.slice(0, 400)}`) as Error & {
+      // If a specific Gemini model rejects thinkingLevel, retry seamlessly without thinkingConfig
+      if (!res.ok && useThinkingConfig && res.status === 400) {
+        const errPeek = await res.text().catch(() => "");
+        if (errPeek.toLowerCase().includes("thinking")) {
+          useThinkingConfig = false;
+          res = await fetchWithTransientRetry(
+            url,
+            () => ({
+              method: "POST",
+              headers: authHeaders("gemini", apiKey),
+              body: JSON.stringify(buildBody(false)),
+            }),
+            {
+              provider: "gemini",
+              timeoutMs: 240_000,
+              signal: req.signal,
+            }
+          );
+        } else {
+          const err = new Error(`gemini HTTP 400: ${errPeek.slice(0, 400)}`) as Error & {
+            status?: number;
+            bodyText?: string;
+          };
+          err.status = 400;
+          err.bodyText = errPeek;
+          throw err;
+        }
+      }
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        const err = new Error(`gemini HTTP ${res.status}: ${errText.slice(0, 400)}`) as Error & {
           status?: number;
           bodyText?: string;
         };
-        err.status = 400;
-        err.bodyText = errPeek;
+        err.status = res.status;
+        err.bodyText = errText;
         throw err;
       }
+
+      return parseProviderJson<GeminiResponse>("gemini", res);
+    };
+
+    let data = await fetchTurn();
+    let inTok = 0;
+    let cachedTok = 0;
+    let thoughtsTok = 0;
+    let outTok = 0;
+    const accountGeminiUsage = (d: GeminiResponse) => {
+      const u = geminiTurnUsage(model, d);
+      inTok += u.inputTokens;
+      cachedTok += u.cachedTokens;
+      thoughtsTok += u.thoughtsTokens;
+      outTok += u.outputTokens;
+      totalUsage = addUsage(totalUsage, {
+        inputTokens: u.inputTokens,
+        outputTokens: u.outputTokens,
+        estimatedCostUsd: u.costUsd,
+      });
+    };
+    accountGeminiUsage(data);
+
+    // Gemini occasionally emits a tool call it cannot encode (MALFORMED_FUNCTION_CALL):
+    // the turn carries no usable call or text. Retry that turn once before giving up.
+    if (normalizeGeminiFinishReason(data.candidates?.[0]?.finishReason) === "malformed") {
+      data = await fetchTurn();
+      accountGeminiUsage(data);
     }
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      const err = new Error(`gemini HTTP ${res.status}: ${errText.slice(0, 400)}`) as Error & {
-        status?: number;
-        bodyText?: string;
-      };
-      err.status = res.status;
-      err.bodyText = errText;
-      throw err;
-    }
-
-    const data = await parseProviderJson<{
-      candidates?: Array<{
-        finishReason?: string;
-        content?: {
-          role?: string;
-          parts?: Array<{
-            text?: string;
-            thought?: boolean;
-            functionCall?: { name: string; args?: Record<string, unknown> };
-            [k: string]: unknown;
-          }>;
-        };
-      }>;
-      usageMetadata?: {
-        promptTokenCount?: number;
-        cachedContentTokenCount?: number;
-        candidatesTokenCount?: number;
-        thoughtsTokenCount?: number;
-      };
-    }>("gemini", res);
-
-    const finishReason = data.candidates?.[0]?.finishReason;
-    const stopReason = typeof finishReason === "string" ? finishReason : undefined;
+    const rawFinish = data.candidates?.[0]?.finishReason;
+    const stopReason =
+      typeof rawFinish === "string"
+        ? rawFinish
+        : typeof data.promptFeedback?.blockReason === "string"
+        ? data.promptFeedback.blockReason
+        : undefined;
     finalStopReason = stopReason;
-
-    const inTok = data.usageMetadata?.promptTokenCount ?? 0;
-    const cachedTok = data.usageMetadata?.cachedContentTokenCount ?? 0;
-    const thoughtsTok = data.usageMetadata?.thoughtsTokenCount ?? 0;
-    const outTok = (data.usageMetadata?.candidatesTokenCount ?? 0) + thoughtsTok;
-    const effectiveIn = effectiveInputTokens(model, "gemini", Math.max(0, inTok - cachedTok), cachedTok);
-    totalUsage = addUsage(totalUsage, {
-      inputTokens: inTok,
-      outputTokens: outTok,
-      estimatedCostUsd: estimateCostUsd(model, effectiveIn, outTok),
-    });
 
     const parts = data.candidates?.[0]?.content?.parts ?? [];
     const textChunks = parts
@@ -1595,6 +1780,11 @@ async function runGemini(
     const turnText = textChunks.join("\n\n");
 
     const fnCalls = parts.filter((p) => p.functionCall && typeof p.functionCall.name === "string");
+    const turnFinishReason = withToolUse(
+      normalizeGeminiFinishReason(rawFinish, data.promptFeedback?.blockReason),
+      fnCalls.length > 0
+    );
+    finalFinishReason = turnFinishReason;
     if (!fnCalls.length || !req.toolsEnabled || turn >= effectiveMaxTurns) {
       finalText = turnText;
       turnMetrics.push({
@@ -1608,6 +1798,7 @@ async function runGemini(
         toolCalls: 0,
         toolsDisabled,
         ...(stopReason ? { stopReason } : {}),
+        finishReason: turnFinishReason,
       });
       break;
     }
@@ -1623,17 +1814,16 @@ async function runGemini(
       const fc = part.functionCall!;
       const tStart = Date.now();
       const args = (fc.args ?? {}) as Record<string, unknown>;
-      const exec = await executeCandidateTool({
-        toolName: fc.name,
-        args,
-        workspacePath: req.workspacePath ?? null,
-        outputDir: requireToolOutputDir(req),
-        pythonTimeoutMs: req.pythonTimeoutMs ?? 20_000,
-      });
-      if (fc.name === "run_python" && exec.ok) {
+      const { exec, executed } = await runProviderToolCall(
+        req,
+        { name: fc.name, args },
+        { truncated: turnFinishReason === "length" }
+      );
+      if (executed && fc.name === "run_python" && exec.ok) {
         hasSuccessfulPython = true;
       }
       if (
+        executed &&
         shouldGrantToolRecoveryTurn({
           toolName: fc.name,
           ok: exec.ok,
@@ -1668,6 +1858,7 @@ async function runGemini(
       toolCalls: fnCalls.length,
       toolsDisabled,
       ...(stopReason ? { stopReason } : {}),
+      finishReason: turnFinishReason,
     });
     req.onTurnProgress?.({
       modelUsed: model,
@@ -1685,6 +1876,7 @@ async function runGemini(
     toolTrace,
     turnMetrics,
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
+    finishReason: finalFinishReason,
     durationMs: Date.now() - started,
   };
 }
