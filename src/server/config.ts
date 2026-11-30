@@ -43,7 +43,7 @@ export const PRICES_AS_OF = "2026-11-30";
 export interface ModelPrice {
   /** Model ID (exact rows) or family prefix (prefix rows). */
   model: string;
-  /** "exact" rows match the ID (optionally with a -YYYYMMDD snapshot suffix); "prefix" rows match any ID starting with `model`. */
+  /** "exact" rows match the ID (optionally with a dated snapshot or -latest suffix); "prefix" rows match any ID starting with `model`. */
   match: "exact" | "prefix";
   inputPerM: number;
   outputPerM: number;
@@ -129,7 +129,8 @@ export interface ModelPriceLookup {
   matched?: string;
 }
 
-const SNAPSHOT_SUFFIX = /^-\d{8}$/;
+// Dated snapshots: Anthropic uses -YYYYMMDD, OpenAI -YYYY-MM-DD; some vendors also publish -latest aliases.
+const SNAPSHOT_SUFFIX = /^-(\d{8}|\d{4}-\d{2}-\d{2}|latest)$/;
 
 function rowMatches(row: ModelPrice, lower: string): boolean {
   if (row.match === "prefix") return lower.startsWith(row.model);

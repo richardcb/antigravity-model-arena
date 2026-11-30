@@ -150,7 +150,8 @@ function install(targetDir) {
 
   console.log(`\nInstalled Model Arena plugin:`);
   console.log(`  plugin directory : ${targetDir}`);
-  console.log(`  data directory   : ${resolveDataDir()} (API keys, config, run history; created on first use)`);
+  console.log(`  data directory   : chosen by Antigravity (PLUGIN_DATA); outside Antigravity it defaults to ${resolveDataDir()}`);
+  console.log(`                     It holds your API keys, config and run history and is created on first use.`);
   console.log(`\nNext step: restart Antigravity, then run /arena-setup to add your API keys.`);
 }
 
@@ -165,8 +166,8 @@ function uninstall(targetDir) {
   }
   fs.rmSync(targetDir, { recursive: true, force: true });
   console.log(`Removed plugin directory: ${targetDir}`);
-  console.log(`Left untouched: ${resolveDataDir()}`);
-  console.log("That data directory holds your API keys (.env), config.json and run history. Delete it yourself if you want those gone too.");
+  console.log("Left untouched: the plugin data directory (API keys in .env, config.json and run history).");
+  console.log(`Antigravity chooses its location (PLUGIN_DATA); the fallback is ${resolveDataDir()}. Delete it yourself if you want those gone too.`);
   console.log("Restart Antigravity to finish removing the plugin.");
 }
 

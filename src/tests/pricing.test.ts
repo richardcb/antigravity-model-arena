@@ -70,3 +70,13 @@ test("Anthropic cache writes keep the 1.25x multiplier", () => {
 test("estimateCostUsd keeps its signature and arithmetic", () => {
   assert.equal(estimateCostUsd("gpt-5-mini", 1_000_000, 1_000_000), 2.25);
 });
+
+test("dated snapshot and -latest suffixes resolve to the base model's row", () => {
+  for (const id of ["claude-opus-5-5-20260915", "gpt-6.2-sol-2026-09-15", "gpt-6.2-sol-latest"]) {
+    const price = lookupModelPrice(id);
+    assert.equal(price.known, true, id);
+  }
+  assert.equal(lookupModelPrice("gpt-6.2-sol-2026-09-15").matched, "gpt-6.2-sol");
+  // A different model that merely shares a prefix must not inherit the price.
+  assert.equal(lookupModelPrice("gpt-6.2-sol-mini").known, false);
+});
