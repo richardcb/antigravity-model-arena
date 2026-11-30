@@ -84,6 +84,17 @@ To run the tool on a platform with no sandbox, set `"allowUnsandboxedPython": tr
 
 One known limit on macOS: sandboxed code can still read the launch environment of your other processes. If you put API keys in environment variables rather than saving them in the side pane, a prompt-injected model could print them into its answer. It has no network access to send them anywhere else. Saving keys in the pane avoids this.
 
+## Advanced settings
+
+These live in `config.json` in the plugin data directory and have no control in the side pane yet. Both are off by default.
+
+| Setting | Effect |
+|---|---|
+| `"stragglerGraceSeconds": 30` | Once every other API seat has finished, the last seat gets this many seconds and is then stopped, so a run is not held to its slowest model. In the benchmark logs the slowest seat finished about 90 seconds after the others on average. The trade-off is losing that seat's answer. Needs three or more API seats. |
+| `"allowUnsandboxedPython": true` | Lets the Python analysis tool run where no OS sandbox exists. See [Sandbox](#sandbox) before enabling it. |
+
+Each seat also has a fixed deadline (6 minutes in grounded mode, 10 in tools mode), and you can stop a run at any time by asking the agent to cancel it.
+
 ## Troubleshooting
 
 - **A seat says the key is missing.** Open the **Keys & Models** tab (or run `/arena-setup`) and add the key, or export the matching environment variable. Also check that the provider is enabled there.
