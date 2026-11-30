@@ -10,6 +10,7 @@ import {
   normalizeChatCompletionsFinishReason,
   normalizeGeminiFinishReason,
   normalizeOpenAiResponsesFinishReason,
+  parseToolCallArguments,
   runProviderCompletion,
 } from "../server/providers.js";
 import type { ApiProviderId } from "../shared/types.js";
@@ -330,6 +331,54 @@ test("finish reasons: Gemini MALFORMED_FUNCTION_CALL retries the turn once, then
     assert.equal(gaveUp.finishReason, "malformed");
     assert.equal(gaveUp.stopReason, "MALFORMED_FUNCTION_CALL");
     assert.equal(gaveUp.usage.inputTokens, 200);
+  } finally {
+    globalThis.fetch = origFetch;
+    env.cleanup();
+  }
+});
+
+test("tool arguments: invalid JSON is reported back to the model instead of running the tool with {}", async () => {
+  assert.deepEqual(parseToolCallArguments(""), { args: {} });
+  assert.deepEqual(parseToolCallArguments(undefined), { args: {} });
+  assert.deepEqual(parseToolCallArguments('{"path":"a"}'), { args: { path: "a" } });
+  assert.match(parseToolCallArguments('{"path": "a"').error ?? "", /JSON|Expected|Unterminated/i);
+  assert.equal(parseToolCallArguments("[1,2]").error, "arguments must be a JSON object");
+  assert.equal(parseToolCallArguments('"str"').error, "arguments must be a JSON object");
+
+  const env = withEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    for (const provider of ["openai", "xai"] as ApiProviderId[]) {
+      const bodies: Array<Record<string, unknown>> = [];
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return json(
+          bodies.length === 1
+            ? toolCallTurn(provider, { rawArgs: '{"path": "note.txt"' })
+            : textTurn(provider, "Final.")
+        );
+      }) as typeof fetch;
+
+      const res = await runProviderCompletion({
+        dataDir: env.dataDir,
+        provider,
+        model: MODELS[provider],
+        effort: "low",
+        systemPrompt: "sys",
+        userPrompt: "read note.txt",
+        toolsEnabled: true,
+        workspacePath: env.ws,
+        outputDir: env.out,
+        maxToolTurns: 3,
+      });
+
+      assert.equal(bodies.length, 2);
+      const sent = sentToolResult(provider, bodies[1]);
+      assert.match(sent, /^Invalid JSON in tool arguments: .+\. Resend the call with valid JSON\.$/, `${provider}: ${sent}`);
+      assert.ok(!sent.includes("EISDIR"), `${provider}: tool must not have run with empty args`);
+      assert.equal(res.toolTrace[0].ok, false);
+      assert.match(res.toolTrace[0].error ?? "", /Invalid JSON/);
+    }
   } finally {
     globalThis.fetch = origFetch;
     env.cleanup();

@@ -576,6 +576,29 @@ function withToolUse(finish: FinishReason, hasToolCalls: boolean): FinishReason 
   return hasToolCalls && finish === "stop" ? "tool_use" : finish;
 }
 
+/**
+ * Parses tool-call arguments that a provider hands over as a JSON string.
+ * An empty string means "no arguments". Anything that is not a JSON object is
+ * reported as an error instead of silently becoming {}.
+ */
+export function parseToolCallArguments(
+  raw: string | null | undefined
+): { args: Record<string, unknown>; error?: string } {
+  if (raw === undefined || raw === null || raw.trim() === "") {
+    return { args: {} };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return { args: {}, error: err instanceof Error ? err.message : String(err) };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { args: {}, error: "arguments must be a JSON object" };
+  }
+  return { args: parsed as Record<string, unknown> };
+}
+
 export const TRUNCATED_TOOL_CALL_MESSAGE =
   "This tool call was not run: your response hit the output-token limit, so the call's arguments were cut off. Resend a shorter call (for example less code or a smaller request).";
 
@@ -591,11 +614,20 @@ export interface ProviderToolCallOutcome {
  */
 export async function runProviderToolCall(
   req: CompletionRequest,
-  call: { name: string; args: Record<string, unknown> },
+  call: { name: string; args: Record<string, unknown>; argsError?: string },
   opts: { truncated: boolean }
 ): Promise<ProviderToolCallOutcome> {
   if (opts.truncated) {
     return { exec: { ok: false, output: TRUNCATED_TOOL_CALL_MESSAGE }, executed: false };
+  }
+  if (call.argsError !== undefined) {
+    return {
+      exec: {
+        ok: false,
+        output: `Invalid JSON in tool arguments: ${call.argsError}. Resend the call with valid JSON.`,
+      },
+      executed: false,
+    };
   }
   const exec = await executeCandidateTool({
     toolName: call.name,
@@ -1246,15 +1278,10 @@ async function runOpenAiResponses(
     const callOutputs: Array<Record<string, unknown>> = [];
     for (const fc of fnCalls) {
       const tStart = Date.now();
-      let parsedArgs: Record<string, unknown> = {};
-      try {
-        parsedArgs = JSON.parse(fc.arguments || "{}") as Record<string, unknown>;
-      } catch {
-        parsedArgs = {};
-      }
+      const { args: parsedArgs, error: argsError } = parseToolCallArguments(fc.arguments);
       const { exec, executed } = await runProviderToolCall(
         req,
-        { name: fc.name ?? "", args: parsedArgs },
+        { name: fc.name ?? "", args: parsedArgs, argsError },
         { truncated: finishReason === "length" }
       );
       if (executed && fc.name === "run_python" && exec.ok) {
@@ -1476,15 +1503,10 @@ async function runOpenAiCompatible(
 
     for (const tc of toolCalls) {
       const tStart = Date.now();
-      let parsedArgs: Record<string, unknown> = {};
-      try {
-        parsedArgs = JSON.parse(tc.function.arguments || "{}") as Record<string, unknown>;
-      } catch {
-        parsedArgs = {};
-      }
+      const { args: parsedArgs, error: argsError } = parseToolCallArguments(tc.function.arguments);
       const { exec, executed } = await runProviderToolCall(
         req,
-        { name: tc.function.name, args: parsedArgs },
+        { name: tc.function.name, args: parsedArgs, argsError },
         { truncated: turnFinishReason === "length" }
       );
       if (executed && tc.function.name === "run_python" && exec.ok) {
