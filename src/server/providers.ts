@@ -184,20 +184,45 @@ export function makeFetchSignal(timeoutMs: number, external?: AbortSignal): Abor
 
 const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 529]);
 
-function parseRetryAfterMs(res: Response): number | null {
+/** Longest Retry-After the harness will honour before retrying. */
+export const RETRY_AFTER_CAP_MS = 60_000;
+
+/**
+ * A dropped connection is retried only when the failed attempt was short: past
+ * this, the request had probably started generating (and billing) already.
+ */
+export const NETWORK_RETRY_MAX_ATTEMPT_MS = 10_000;
+
+/** Nominal backoff before retry 1, 2, 3 (each +/-20% jitter) when no Retry-After is given. */
+export const DEFAULT_RETRY_BACKOFF_MS = [2_000, 8_000, 20_000] as const;
+
+export function parseRetryAfterMs(res: Response): number | null {
   const header = res.headers.get("retry-after");
   if (header === null) return null;
   const trimmed = header.trim();
   if (!trimmed) return null;
   const seconds = Number(trimmed);
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(10_000, Math.max(0, Math.round(seconds * 1000)));
+    return Math.min(RETRY_AFTER_CAP_MS, Math.max(0, Math.round(seconds * 1000)));
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
-    return Math.min(10_000, Math.max(0, dateMs - Date.now()));
+    return Math.min(RETRY_AFTER_CAP_MS, Math.max(0, dateMs - Date.now()));
   }
   return null;
+}
+
+/**
+ * Backoff before retry number `attempt + 1`: roughly 2 s, 8 s, 20 s with +/-20%
+ * jitter. `baseDelayMs` scales the schedule (base, 4x base, 10x base) for tests.
+ */
+export function transientBackoffDelayMs(attempt: number, baseDelayMs?: number): number {
+  const schedule =
+    baseDelayMs === undefined
+      ? DEFAULT_RETRY_BACKOFF_MS
+      : ([baseDelayMs, baseDelayMs * 4, baseDelayMs * 10] as const);
+  const nominal = schedule[Math.min(Math.max(0, attempt), schedule.length - 1)];
+  return Math.max(0, Math.round(nominal * (0.8 + Math.random() * 0.4)));
 }
 
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
@@ -224,8 +249,12 @@ export interface TransientRetryOptions {
   provider: ApiProviderId;
   timeoutMs: number;
   signal?: AbortSignal;
+  /** Retries after the first attempt (default 3). */
   maxRetries?: number;
+  /** Scales the 2 s / 8 s / 20 s backoff schedule (tests use a few ms). */
   baseDelayMs?: number;
+  /** Network errors are retried only if the attempt failed faster than this (default 10 s). */
+  networkRetryWindowMs?: number;
 }
 
 const NON_RETRYABLE_TIMEOUT_NAMES = new Set([
@@ -259,16 +288,21 @@ export function isTimeoutOrAbortError(err: unknown): boolean {
 }
 
 /**
- * Performs a provider HTTP request with bounded retry on transient 429/5xx
- * statuses and transient network errors, honoring Retry-After and AbortSignal.
+ * Performs a provider HTTP request with bounded retry:
+ * - 429 / 5xx / 529: retried up to `maxRetries` times, waiting Retry-After (capped
+ *   at 60 s) or roughly 2 s, 8 s, 20 s with jitter.
+ * - Network errors: retried only when the failed attempt lasted under ~10 s (the
+ *   request probably never started generating, so a retry cannot double-bill).
+ * - Timeouts and aborts are never retried, and the caller's AbortSignal stops
+ *   everything immediately, including a backoff wait.
  */
 export async function fetchWithTransientRetry(
   url: string,
   initFactory: (signal: AbortSignal) => RequestInit,
   opts: TransientRetryOptions
 ): Promise<Response> {
-  const maxRetries = opts.maxRetries ?? 2;
-  const baseDelayMs = opts.baseDelayMs ?? 500;
+  const maxRetries = opts.maxRetries ?? DEFAULT_RETRY_BACKOFF_MS.length;
+  const networkWindowMs = opts.networkRetryWindowMs ?? NETWORK_RETRY_MAX_ATTEMPT_MS;
 
   for (let attempt = 0; ; attempt++) {
     if (opts.signal?.aborted) {
@@ -276,6 +310,7 @@ export async function fetchWithTransientRetry(
     }
 
     let res: Response;
+    const attemptStarted = Date.now();
     try {
       const fetchSignal = makeFetchSignal(opts.timeoutMs, opts.signal);
       res = await fetch(url, {
@@ -286,15 +321,12 @@ export async function fetchWithTransientRetry(
       if (
         opts.signal?.aborted ||
         isTimeoutOrAbortError(err) ||
-        attempt >= maxRetries
+        attempt >= maxRetries ||
+        Date.now() - attemptStarted >= networkWindowMs
       ) {
         throw err;
       }
-      const delayMs = Math.min(
-        10_000,
-        baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 150)
-      );
-      await sleepWithAbort(delayMs, opts.signal);
+      await sleepWithAbort(transientBackoffDelayMs(attempt, opts.baseDelayMs), opts.signal);
       continue;
     }
 
@@ -304,13 +336,7 @@ export async function fetchWithTransientRetry(
 
     const retryAfterMs = parseRetryAfterMs(res);
     await res.text().catch(() => "");
-    const delayMs =
-      retryAfterMs !== null
-        ? retryAfterMs
-        : Math.min(
-            10_000,
-            baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 150)
-          );
+    const delayMs = retryAfterMs !== null ? retryAfterMs : transientBackoffDelayMs(attempt, opts.baseDelayMs);
     await sleepWithAbort(delayMs, opts.signal);
   }
 }

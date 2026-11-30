@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { saveApiKeys } from "../server/config.js";
@@ -11,7 +13,11 @@ import {
   normalizeGeminiFinishReason,
   normalizeOpenAiResponsesFinishReason,
   ProviderRunError,
+  RETRY_AFTER_CAP_MS,
+  fetchWithTransientRetry,
   isModelNotFoundError,
+  parseRetryAfterMs,
+  transientBackoffDelayMs,
   modelFamilyKey,
   parseToolCallArguments,
   pickBestFallbackModel,
@@ -621,5 +627,134 @@ test("model fallback: no same-tier model fails clearly; a missing model after to
   } finally {
     globalThis.fetch = origFetch;
     env.cleanup();
+  }
+});
+
+/** Local 127.0.0.1 server; `handler` decides per request (attempt numbers start at 1). */
+async function withLocalServer(
+  handler: (attempt: number, req: http.IncomingMessage, res: http.ServerResponse) => void,
+  fn: (url: string, attempts: () => number) => Promise<void>
+): Promise<void> {
+  let attempts = 0;
+  const server = http.createServer((req, res) => {
+    attempts++;
+    handler(attempts, req, res);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await fn(`http://127.0.0.1:${port}/v1/test`, () => attempts);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+test("retry policy: backoff schedule, Retry-After honoured up to 60 s", () => {
+  for (let i = 0; i < 50; i++) {
+    const d0 = transientBackoffDelayMs(0);
+    const d1 = transientBackoffDelayMs(1);
+    const d2 = transientBackoffDelayMs(2);
+    assert.ok(d0 >= 1_600 && d0 <= 2_400, `retry 1 ~2 s, got ${d0}`);
+    assert.ok(d1 >= 6_400 && d1 <= 9_600, `retry 2 ~8 s, got ${d1}`);
+    assert.ok(d2 >= 16_000 && d2 <= 24_000, `retry 3 ~20 s, got ${d2}`);
+  }
+  const ra = (v: string) => parseRetryAfterMs(new Response("", { status: 429, headers: { "retry-after": v } }));
+  assert.equal(RETRY_AFTER_CAP_MS, 60_000);
+  assert.equal(ra("60"), 60_000, "a 60 s Retry-After is honoured in full (was capped at 10 s)");
+  assert.equal(ra("15"), 15_000);
+  assert.equal(ra("600"), 60_000);
+  assert.equal(ra("0"), 0);
+});
+
+test("retry policy (local server): a connection dropped after a long attempt is not retried", async () => {
+  // The server reads the request, "generates" for a while, then drops the socket.
+  await withLocalServer(
+    (_attempt, req, _res) => {
+      setTimeout(() => req.socket.destroy(), 150);
+    },
+    async (url, attempts) => {
+      await assert.rejects(() =>
+        fetchWithTransientRetry(url, () => ({ method: "POST", body: "{}" }), {
+          provider: "anthropic",
+          timeoutMs: 5_000,
+          baseDelayMs: 1,
+          networkRetryWindowMs: 100,
+        })
+      );
+      assert.equal(attempts(), 1, "a drop after the request had been running must not be re-sent");
+    }
+  );
+
+  // The same drop, but fast (the request never got going): retried up to maxRetries.
+  await withLocalServer(
+    (attempt, req, res) => {
+      if (attempt < 3) {
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{}");
+    },
+    async (url, attempts) => {
+      const res = await fetchWithTransientRetry(url, () => ({ method: "POST", body: "{}" }), {
+        provider: "anthropic",
+        timeoutMs: 5_000,
+        baseDelayMs: 1,
+        networkRetryWindowMs: 5_000,
+      });
+      assert.equal(res.status, 200);
+      assert.equal(attempts(), 3);
+    }
+  );
+});
+
+test("retry policy (local server): 503/529 overload is retried three times before giving up", async () => {
+  await withLocalServer(
+    (attempt, _req, res) => {
+      if (attempt <= 3) {
+        res.writeHead(attempt === 2 ? 529 : 503, { "Content-Type": "application/json" });
+        res.end('{"error":{"type":"overloaded_error"}}');
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{}");
+    },
+    async (url, attempts) => {
+      const res = await fetchWithTransientRetry(url, () => ({ method: "POST", body: "{}" }), {
+        provider: "anthropic",
+        timeoutMs: 5_000,
+        baseDelayMs: 1,
+      });
+      assert.equal(res.status, 200);
+      assert.equal(attempts(), 4, "three retries (was two, giving up after ~1.6 s)");
+    }
+  );
+});
+
+test("retry policy (local server): the caller's abort ends a Retry-After wait and a backoff immediately", async () => {
+  for (const headers of [{ "Retry-After": "60" }, {}] as Array<Record<string, string>>) {
+    await withLocalServer(
+      (_attempt, _req, res) => {
+        res.writeHead(429, { "Content-Type": "application/json", ...headers });
+        res.end('{"error":{"message":"rate limited"}}');
+      },
+      async (url, attempts) => {
+        const controller = new AbortController();
+        const started = Date.now();
+        setTimeout(() => controller.abort(new DOMException("seat cancelled", "AbortError")), 100);
+        await assert.rejects(
+          () =>
+            fetchWithTransientRetry(url, () => ({ method: "POST", body: "{}" }), {
+              provider: "openai",
+              timeoutMs: 5_000,
+              signal: controller.signal,
+            }),
+          (err: unknown) => (err as { name?: string }).name === "AbortError"
+        );
+        assert.ok(Date.now() - started < 1_500, "must not sit out the wait after the abort");
+        assert.equal(attempts(), 1);
+      }
+    );
   }
 });

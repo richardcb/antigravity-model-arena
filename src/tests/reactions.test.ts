@@ -121,7 +121,8 @@ test("executePeerReactions uses fast siblings at maxTokens=4096, falls back on e
 
       // Simulate xAI failing both fast sibling and fallback -> recorded in reactionErrors
       if (urlStr.includes("api.x.ai")) {
-        return new Response("xai transient failure", { status: 500 });
+        // Retry-After: 0 keeps the (now 2 s / 8 s / 20 s) transient backoff out of the test's wall time.
+        return new Response("xai transient failure", { status: 500, headers: { "Retry-After": "0" } });
       }
 
       if (urlStr.includes("openai.com")) {

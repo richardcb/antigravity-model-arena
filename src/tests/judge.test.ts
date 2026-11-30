@@ -145,8 +145,9 @@ test("executeCrossJudge falls back to configured claude-opus-5-5 when claude-son
     const updated = await executeCrossJudge({ dataDir, store, runId: run.id, judgeProvider: "anthropic" });
     const verdict = updated.rounds[0].judgeVerdict!;
 
-    // HTTP 500 triggers 2 bounded transient retries on claude-sonnet-5-5 before falling back to claude-opus-5-5
+    // HTTP 500 triggers 3 bounded transient retries on claude-sonnet-5-5 before falling back to claude-opus-5-5
     assert.deepEqual(calls, [
+      { model: "claude-sonnet-5-5", effort: "medium" },
       { model: "claude-sonnet-5-5", effort: "medium" },
       { model: "claude-sonnet-5-5", effort: "medium" },
       { model: "claude-sonnet-5-5", effort: "medium" },
