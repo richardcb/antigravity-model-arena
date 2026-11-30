@@ -854,6 +854,11 @@ function renderTopbar(state: ViewState): string {
                 }</button>`
               : ""
           }
+          ${
+            run && active && !inSettings
+              ? `<button id="btn-cancel-run" class="sm danger" title="Stop every model call still in flight for this run. Seats that already finished keep their answers.">Stop run</button>`
+              : ""
+          }
           <button id="btn-refresh" class="icon-btn ${state.isRefreshing ? "spinning" : ""}" title="Refresh state" ${
             state.busy ? "disabled" : ""
           }>${iconHtml("refresh", true)}</button>

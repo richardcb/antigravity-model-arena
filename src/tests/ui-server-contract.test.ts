@@ -72,3 +72,24 @@ test("ui contract: truncated flag (or a max-tokens stopReason) shows a chip on t
   st.selectedCandidateLabel = "Candidate C";
   assert.doesNotMatch(renderApp(st, Date.now()), />Truncated</);
 });
+
+test("ui contract (wired): Stop run appears only while a run is active and calls app_cancel_run", async () => {
+  const running = makeRun(null, { id: "run-live-1", status: "running_candidates" as never });
+  const pane = await bootPane({
+    initialState: { activeRun: running, runs: [], providers: [] },
+    handlers: {
+      app_cancel_run: () => ({ content: [], structuredContent: { cancelled: true } }),
+      app_get_state: () => ({ content: [], structuredContent: { activeRun: running, runs: [], providers: [] } }),
+    },
+  });
+  await pane.settle();
+  assert.ok(pane.q("#btn-cancel-run"), "button is shown for an active run");
+  pane.host.calls.length = 0;
+  await pane.click("#btn-cancel-run");
+  await pane.settle();
+  assert.deepEqual(pane.host.calls.find((c) => c.name === "app_cancel_run")?.arguments, { run_id: "run-live-1" });
+
+  const st = createInitialViewState();
+  st.activeRun = makeRun(null, { status: "ready" as never });
+  assert.doesNotMatch(renderApp(st, Date.now()), /btn-cancel-run/, "no Stop button once the run has settled");
+});

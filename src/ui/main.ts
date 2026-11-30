@@ -416,6 +416,19 @@ function bindEvents() {
     render(true);
   });
 
+  document.getElementById("btn-cancel-run")?.addEventListener("click", async () => {
+    const runId = state.activeRun?.id;
+    if (!runId) return;
+    try {
+      const res = await app.callServerTool({ name: "app_cancel_run", arguments: { run_id: runId } });
+      const cancelled = (res.structuredContent as { cancelled?: boolean } | undefined)?.cancelled === true;
+      showToast(cancelled ? "Stopping the run…" : "Nothing is running for this run in the server.");
+    } catch (err) {
+      showToast(`Could not stop the run: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    void refreshState(runId, true);
+  });
+
   document.getElementById("btn-reveal")?.addEventListener("click", async () => {
     if (!state.activeRun) return;
     const next = !state.activeRun.revealed;
