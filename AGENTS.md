@@ -47,11 +47,14 @@ Start with `src/shared/types.ts` and `src/server/index.ts`, then dive into `orch
 ├── AGENTS.md                        # This repository guide for agents & humans
 ├── CLAUDE.md                        # Entry pointer for Claude agents (references AGENTS.md)
 ├── README.md                        # User-facing overview & quick start
-├── package.json                     # ESM TypeScript project, scripts, minimal deps (MCP SDK + zod)
+├── SECURITY.md                      # Vulnerability reporting + trust model
+├── .github/workflows/ci.yml         # macOS CI: build, test, UI typecheck
+├── package.json                     # ESM TypeScript project, scripts; runtime deps are only the MCP SDK + zod
 ├── tsconfig.server.json             # Compiles src/{server,shared,tests} -> dist/ (NodeNext / ES2022)
+├── tsconfig.ui.json                 # `npm run typecheck:ui` (Vite does not type-check)
 ├── vite.config.ts                   # Bundles src/ui/ -> single-file dist/ui/index.html
 ├── scripts/
-│   └── install-plugin.mjs           # Copies plugin/, dist/, package.json & symlinks node_modules to ~/.gemini/config/plugins/arena
+│   └── install-plugin.mjs           # Copies plugin/ + dist/ and runs `npm ci --omit=dev` in the target (default ~/.gemini/config/plugins/arena; override with ARENA_PLUGIN_DIR / --target); `--uninstall` removes it
 ├── plugin/                          # Antigravity plugin manifest & skills
 │   ├── plugin.json                  # Plugin metadata & suggested prompts
 │   ├── mcp_config.json              # Launches `node ${PLUGIN_ROOT}/dist/server/index.js --data_dir=${PLUGIN_DATA}`
@@ -62,28 +65,28 @@ Start with `src/shared/types.ts` and `src/server/index.ts`, then dive into `orch
 │       └── arena-setup/SKILL.md     # Key/model setup workflow
 ├── src/
 │   ├── shared/
-│   │   └── types.ts                 # All shared interfaces: ArenaRun, ArenaRound, CandidateResult, PeerReaction, ClaimMapEntry, JudgeVerdict, ArenaConfig, telemetry types
+│   │   ├── types.ts                 # All shared interfaces: ArenaRun, ArenaRound, CandidateResult, PeerReaction, ClaimMapEntry, JudgeVerdict, ArenaConfig, telemetry types
+│   │   ├── ui-view.ts               # Pure side-pane view: renderApp(state, nowMs, deps) -> HTML string, payload normalisation, esc(), chat-message builders. No DOM or host imports, so node:test can drive it
+│   │   └── ui-markdown.ts           # marked (GFM) + DOMPurify allowlist for model-written markdown
 │   ├── server/
-│   │   ├── index.ts                 # MCP stdio server: registers ui://arena/app.html, 13 LLM tools (arena_*), 7 app-only tools (app_*), in-flight background job tracker
-│   │   ├── orchestration.ts         # Run lifecycle, leak-free prompt builder, parallel candidate fan-out, peer reactions + claim map, cross-vendor judge + fallbacks, multi-round steering, JSON extraction
+│   │   ├── index.ts                 # MCP stdio server: registers ui://arena/app.html, 14 LLM tools (arena_*), 8 app-only tools (app_*), in-flight background job tracker, blinded run summaries
+│   │   ├── orchestration.ts         # Run lifecycle, leak-free prompt builder, parallel candidate fan-out, peer reactions + claim map, cross-vendor judge + verdict validation, stage dedupe/resume/cancel, multi-round steering, JSON extraction
 │   │   ├── providers.ts             # Direct fetch() clients for Anthropic Messages, OpenAI Responses, xAI Chat Completions, Gemini generateContent; tool loops, retries, adaptive turn effort, Anthropic prompt caching, 404 model fallback
-│   │   ├── workspace-tools.ts       # Read-only candidate tools (inspect_workspace, list_files, read_file, search_files, run_python, write_artifact), symlink-safe path guards, PDF/DOCX/XLSX/CSV/JSONL extractors, 40/60 middle compaction, dual-layer Python sandbox
-│   │   ├── config.ts                # DEFAULT_CONFIG, model price table, mode-0600 .env key storage, config validation/sanitization
+│   │   ├── workspace-tools.ts       # Read-only candidate tools (inspect_workspace, list_files, read_file, search_files, run_python, write_artifact), symlink-safe path guards, PDF/DOCX/XLSX/CSV/JSONL extractors, 40/60 middle compaction, Python wrapper
+│   │   ├── sandbox.ts               # The security boundary: Seatbelt profile + bubblewrap args, fail-closed policy, Python interpreter probe, secret redaction
+│   │   ├── config.ts                # DEFAULT_CONFIG, dated exact-ID price table (PRICES_AS_OF, lookupModelPrice), mode-0600 .env key storage, config validation/sanitization
 │   │   └── storage.ts               # RunStore: path-traversal-guarded run dirs, isolated candidate outputDirs, atomic temp-file-rename run.json persistence
 │   ├── ui/
 │   │   ├── index.html               # Minimal shell bundled into dist/ui/index.html via vite-plugin-singlefile
-│   │   ├── main.ts                  # Vanilla TS MCP App client (@modelcontextprotocol/ext-apps): Overview, Claim Map, Candidates, Settings tabs; 10Hz race telemetry; 1.8s polling; blind reveal; chat steering
+│   │   ├── main.ts                  # MCP App client (@modelcontextprotocol/ext-apps): state, host bridge and event wiring only; assigns renderApp() output to #root; 10Hz race telemetry; 1.8s polling while a run is active
 │   │   └── styles.css               # Antigravity-themed side-pane styles
-│   └── tests/                       # 9 Node test files (72 tests, `node --test dist/tests/*.test.js`)
-│       ├── anthropic-cache.test.ts  # Sliding-window Anthropic cache_control breakpoints & T4 stripping
-│       ├── arena.test.ts            # Core config, claim map, sandbox, blinding, v1.0 defaults, turnMetrics
-│       ├── config-storage.test.ts   # RunStore path traversal, cost precision, config sanitization
-│       ├── judge.test.ts            # Sonnet judge routing, Opus fallback, base-vs-score consistency
-│       ├── orchestration-server.test.ts # Background job tracking, wait_seconds, error propagation, pipeline upgrade
-│       ├── providers-hardening.test.ts  # Transient 429/5xx retry, Retry-After, JSON envelope errors, Responses API json keyword, timeouts
-│       ├── reactions.test.ts        # Fast sibling reaction routing, fallback, partial failure tolerance, clipped excerpt notices
-│       ├── turn-effort.test.ts      # Adaptive tool-turn effort, grounded xAI effort, Gemini mode=ANY/part filtering, +1 Python recovery turn, stopReason
-│       └── workspace-tools.test.ts  # inspect_workspace, JSON/JSONL schema previews, compactMiddle, symlink escapes, Python sandbox escapes, DOCX/XLSX/CSV extraction
+│   └── tests/                       # node:test files, run as compiled `dist/tests/*.test.js`; one file per area
+│       ├── sandbox.test.ts          # Red-team regressions: reads of keys/rubric/peer drafts, network, fork/exec, symlink + FIFO writes, fail-closed
+│       ├── trust.test.ts            # Forged judge blocks, incomplete verdicts, double billing, empty/cut-off answers, interrupted runs, round-2 prompts
+│       ├── server-blinding.test.ts  # What the coordinator sees through LLM-visible tools while a run is blinded; cancel; restart recovery
+│       ├── pricing.test.ts          # Exact-ID price lookup, cached-input prices, unknown-model flag
+│       ├── ui-*.test.ts             # Side pane: pure renderApp() tests and "wired" tests that run the real main.ts in jsdom against a fake host (ui-harness.ts, ui-fixtures.ts)
+│       └── ...                      # arena, judge, reactions, orchestration-server, providers-hardening, turn-effort, anthropic-cache, config-storage, workspace-tools
 ├── fixtures/                        # Offline benchmark workspaces for evaluating arena changes
 │   ├── BENCHMARK_SPEC.md            # Ground-truth traps, hidden rubrics, and organic prompts (NEVER expose to candidates!)
 │   ├── q4-expansion/                # Quantitative revenue/unit-economics knowledge-work benchmark
@@ -108,12 +111,13 @@ Start with `src/shared/types.ts` and `src/server/index.ts`, then dive into `orch
 
 ### MCP Tool Surface (`src/server/index.ts`)
 
-- **13 LLM-visible tools:**
-  - Lifecycle: `arena_create_run`, `arena_run_candidates`, `arena_wait_run`, `arena_run_pipeline`, `arena_submit_candidate`, `arena_run_reactions`, `arena_submit_reactions`, `arena_run_judge`, `arena_append_round`
+- **14 LLM-visible tools:**
+  - Lifecycle: `arena_create_run`, `arena_run_candidates`, `arena_wait_run`, `arena_run_pipeline`, `arena_submit_candidate`, `arena_run_reactions`, `arena_submit_reactions`, `arena_run_judge`, `arena_cancel_run`, `arena_append_round`
   - Inspection / UI: `arena_open` (side-pane entrypoint), `arena_status`, `arena_get_run` (compact summary by default; `include_full_responses` opt-in), `arena_list_runs`
-  - Long-running candidate/pipeline jobs run in the background (`inflightJobs` map keyed by `${runId}:${roundIndex}`) with bounded `wait_seconds` (max 45s) so MCP tool calls never hit client timeouts.
-- **7 App-only tools (`_meta: { ui: { visibility: ["app"] } }` — invisible to the LLM):**
-  - `app_get_state`, `app_toggle_reveal`, `app_save_keys`, `app_save_config`, `app_detect_models`, `app_run_reactions`, `app_run_judge`
+  - Every model-calling stage (candidates, pipeline, reactions, judge) runs as a tracked background job (`inflightJobs`) with a bounded `wait_seconds` (max 45s), and answers with an `Action:` line (`proceed`, `poll_again`, `wait_timer`, `submit_native`, `rerun_needed`, `stop`) that the skills key off.
+  - Their `structuredContent` is only `{ activeRunId, refresh }`. The pane loads run data through `app_get_state`.
+- **8 App-only tools (`_meta: { ui: { visibility: ["app"] } }` — invisible to the LLM):**
+  - `app_get_state`, `app_toggle_reveal`, `app_save_keys`, `app_save_config`, `app_detect_models`, `app_run_reactions`, `app_run_judge`, `app_cancel_run`
 
 ### Runtime Storage Layout (`${PLUGIN_DATA}` / `--data_dir`)
 
@@ -140,17 +144,24 @@ ${PLUGIN_DATA}/
 Any recommendation or refactor should preserve these invariants (or explicitly justify changing them):
 
 1. **Strict Blinding & Anti-Leakage:**
-   - Candidate prompts (`buildCandidatePrompts`) must never contain rubric criteria, vendor names, or meta-terms (`arena`, `judge`, `rubric`, `candidate`, `other models`).
+   - Candidate prompts (`buildCandidatePrompts`) must never contain rubric criteria, vendor names, seat labels, or meta-terms (`arena`, `judge`, `rubric`, `candidate`, `other models`). Round 2+ restates the original task and names prior work `Draft N`.
    - Seat labels (`Candidate A`–`D`) are randomly assigned via `crypto.randomInt`.
    - The cross-vendor judge is never `gemini` because the Antigravity coordinator itself runs on Gemini.
+   - The coordinator is blind too until the user clicks Reveal: LLM-visible tool results carry no run object, and `summarizeRunForModel` omits per-seat cost and scrubs vendor/model names from errors (`scrubVendorNames`). Anything new you add to a tool result needs the same treatment.
    - `fixtures/BENCHMARK_SPEC.md` contains planted ground-truth answers and rubrics — never pass it to candidates.
 2. **Secret Isolation:**
    - API keys are stored in `${PLUGIN_DATA}/.env` (`chmod 0600`) via `app_save_keys` (`visibility: ["app"]`) or read from environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`). No LLM-visible tool ever reads, echoes, or accepts raw API keys.
-3. **Read-Only Workspace & Dual-Layer Python Sandbox (`src/server/workspace-tools.ts`):**
+   - The plugin data directory is a protected path: sandboxed code cannot read it, `packGroundingFiles` refuses files inside it, and known key values are redacted from tool output (`redactSecrets`).
+3. **Candidate Code Runs Only Inside an OS Sandbox (`src/server/sandbox.ts`):**
+   - Threat model: a candidate that was prompt-injected by a document in the workspace. `src/tests/sandbox.test.ts` holds the reproductions; keep them green.
+   - **macOS Seatbelt** (`buildSeatbeltProfile`): denies network, fork, exec outside the Python install, signals and Mach lookups, all writes outside `OUTPUT_DIR`, and `file-read-data` under `/Users`, `/Volumes`, temp dirs and the data directory. Re-allowed: the workspace, the Python install, `OUTPUT_DIR`. Later rules win, so the order of the rules is load-bearing.
+   - **Linux bubblewrap** (`buildBwrapArgs`): allowlisted read-only binds (system dirs, Python install, workspace), `OUTPUT_DIR` read-write, `--unshare-all`. Written by inspection; not yet run on Linux.
+   - **No sandbox available** (Windows, missing `sandbox-exec`/`bwrap`): `run_python` refuses to run unless the user sets `allowUnsandboxedPython: true`. Keep it fail-closed.
+   - The Python wrapper's `builtins.open` guard and audit hook give the model clear errors; Python code can disable them, so they are a usability layer and never the boundary.
+   - The server itself must not trust `OUTPUT_DIR`: write there only through `writeFileExclusive` (unlink + `O_EXCL | O_NOFOLLOW`), and read workspace files only after `assertRegularFile`.
+   - Document extractors run through the same sandbox with a minimal environment and an empty working directory.
    - `assertWithinRoot()` uses `lstatSync` + `realpathSync` across every path segment to block traversal and symlink escapes (including dangling symlinks).
-   - `run_python` runs in a stateless subprocess with `cwd = OUTPUT_DIR` and `WORKSPACE_DIR` read-only, guarded by:
-     - **Layer 1 (OS):** macOS `/usr/bin/sandbox-exec` Seatbelt profile or Linux `bwrap` (`--ro-bind / / --bind OUTPUT_DIR OUTPUT_DIR`).
-     - **Layer 2 (Python):** wrapper script replacing `builtins.open` and installing `sys.addaudithook` to block file writes, unlinks, renames, symlinks, subprocesses (`Popen`, `os.system`, `fork`, `exec`), and non-read-only `sqlite3.connect` outside `OUTPUT_DIR`.
+   - Known gap: on macOS, sandboxed code can read other same-user processes' launch environment through `sysctl(KERN_PROCARGS2)`; no Seatbelt rule tried blocks it.
 4. **Empirical Tuning Lessons (see `tuning-log.tsv` & `generalization-log.tsv`):**
    - **Don't push a giant preflight brief into Turn 0** (Iter 1 regressed +32% time / +17% cost); instead provide `inspect_workspace` as tool #1 (Iter 4).
    - **Don't lock all tool turns to `low` effort or force synthesis immediately after Turn 2 Python** (Iter 6 & Iter 9 dropped quality sharply when models discovered anomalies on T2 and needed T3 to recompute). Keep `resolveToolTurnEffort`: `low` for early discovery (`turn <= 2` before successful Python), `medium` after successful Python or `turn >= 3` with tools enabled, and full `baseEffort` on the final `toolsDisabled` turn.
@@ -163,6 +174,12 @@ Any recommendation or refactor should preserve these invariants (or explicitly j
      - **Review clipping & tool compaction:** `compactMiddleWithStats` keeps ~40% head / ~60% tail (`RUN_PYTHON_STDOUT_CAP = 10_000`, `PROVIDER_TOOL_OUTPUT_CAP = 16_000`). Peer reaction and judge excerpts use `16_000` / `24_000` char caps with an explicit `[clipped by harness ...]` notice so reviewers do not falsely accuse candidates of truncation.
      - **Fast sibling routing with fallback:** Peer reactions route to fast same-vendor siblings (`resolveReactionTarget`) and Anthropic judging routes to `claude-sonnet-5-5` at `medium` effort (`resolveJudgeTarget`), automatically falling back to the primary configured model on API or JSON-parse failure.
 
+5. **Results Must Be Trustworthy:**
+   - Candidate text is untrusted input to the reviewers. Reaction and judge prompts wrap it with `wrapUntrustedBlock` (a tag carrying a per-prompt random nonce) and `untrustedBlockRules`; route any new model-written text into those prompts the same way.
+   - A judge verdict is stored only if `validateJudgeScores` passes (a 1–5 score for every completed seat on every criterion). On failure the judge retries once, then records `judgeError`. Scores are never invented.
+   - Stages are idempotent (`runStageOnce`): a duplicate call joins the running stage, `executeApiCandidates` re-runs only unfinished seats, and reviews made stale by a re-run seat are cleared. Spend on replaced or failed work stays in the total (`discardedStageUsage`).
+   - An empty answer is a failed seat; an answer cut off at the output limit is `truncated` and flagged to reviewers. Run status `error` means fewer than two usable answers; `interrupted` means the owning server process died (`markInterruptedRuns`).
+
 ---
 
 ## 5. Development, Build & Test Commands
@@ -170,25 +187,32 @@ Any recommendation or refactor should preserve these invariants (or explicitly j
 Requires **Node.js 22+** (uses native `fetch`, `AbortSignal.any`, `AbortSignal.timeout`, and `node:test`) and **Python 3** (for `run_python` and PDF/DOCX/XLSX extraction; optional packages `pypdf`, `python-docx`, `openpyxl`).
 
 ```bash
-npm install             # Install dev/runtime dependencies
-npm run build:server    # Compile src/{server,shared,tests} -> dist/ via tsc
-npm run build:ui        # Bundle src/ui -> single-file dist/ui/index.html via Vite
-npm run build           # Run both build:server and build:ui
-npm test                # Run all 72 unit & sandbox tests (`node --test dist/tests/*.test.js`)
-npm run install-plugin  # Rebuild and sync plugin into ~/.gemini/config/plugins/arena
+npm install               # Install dev/runtime dependencies
+npm run build:server      # Compile src/{server,shared,tests} -> dist/ via tsc
+npm run build:ui          # Bundle src/ui -> single-file dist/ui/index.html via Vite
+npm run build             # Run both build:server and build:ui
+npm test                  # Run every dist/tests/*.test.js (server, sandbox and jsdom UI tests)
+npm run typecheck:ui      # Type-check src/ui (the Vite build does not)
+npm run install-plugin    # Rebuild and install into ~/.gemini/config/plugins/arena (the user's live install)
+npm run uninstall-plugin  # Remove the installed plugin; keys and runs in the data dir are kept
 ```
 
 > **Important:** `npm test` executes compiled JavaScript in `dist/tests/*.test.js`. Always run `npm run build:server` (or `npm run build`) after editing TypeScript files before running `npm test`.
 
 ---
 
-## 6. High-Leverage Areas for Code Review & Recommendations
+## 6. Open Problems
 
-If you are auditing this repository to recommend improvements, here are the highest-signal areas to inspect:
+Known gaps, most consequential first. Each is a real limitation today, not a style preference.
 
-- **Concurrency & state persistence (`src/server/storage.ts`, `src/server/orchestration.ts`):** `RunStore.saveRun` uses atomic rename, but parallel candidates (`Promise.all` + `onTurnProgress`) and concurrent UI actions (`app_toggle_reveal`) perform unsynchronized read-modify-write cycles on `run.json`.
-- **Provider module structure & configuration (`src/server/providers.ts`, `src/server/config.ts`, `src/server/orchestration.ts`):** `providers.ts` is ~1,730 lines containing four provider loops with duplicated turn-loop scaffolding; fast reaction/judge sibling slugs and pricing tables are hardcoded rather than configurable or dynamically resolved.
-- **MCP server job lifecycle (`src/server/index.ts`):** `arena_run_candidates` and `arena_run_pipeline` use `inflightJobs`, whereas `arena_run_reactions`, `arena_run_judge`, `app_run_reactions`, and `app_run_judge` execute synchronously; `inflightJobs` has no cancellation or persistence across server restarts.
-- **Sandbox & security boundaries (`src/server/workspace-tools.ts`):** Network access inside `run_python` (macOS Seatbelt currently allows `default` except `file-write*`), Windows fallback (Layer 2 Python audit hook only), and `extractReadableFile` / `packGroundingFiles` limits & error handling.
-- **UI architecture & safety (`src/ui/main.ts`):** ~1,750-line monolithic vanilla TS file using full `root.innerHTML` re-renders and regex markdown rendering; zero automated UI unit/DOM tests currently exist.
-- **Observability, cost accuracy & test coverage (`src/tests/`):** 72 backend tests pass, including strong coverage of sandboxing, caching, retries, and effort routing, while UI rendering/state transitions, `executeFullPipeline` end-to-end orchestration, and multi-round steering have lighter or no automated coverage.
+- **Changes since the last live benchmark are unvalidated against real vendors.** The sandbox, trust, server, pane and provider changes are covered by mocked tests only. Run each fixture once (see `tuning-log.tsv` for the baseline) before trusting cost, latency or quality numbers.
+- **Linux sandbox is untested** (`buildBwrapArgs` in `sandbox.ts`), and CI runs on macOS only.
+- **macOS: same-user process environments are readable from the sandbox** via `sysctl(KERN_PROCARGS2)`. Keys saved through the pane are safe; keys passed as environment variables are not.
+- **`OUTPUT_DIR` sits inside the data directory**, so its path shows the words `arena` and `candidate` to model-written code. Moving it needs a copy-back step that treats the directory as hostile.
+- **Tuning decisions rest on single runs.** Every KEEP/REVERT in `tuning-log.tsv` is n=1 on one fixture, with noted variance of 150s+ on one seat. Repeat runs before changing the invariants in section 4.4.
+- **Two server processes sharing one data directory** (two Antigravity windows) interleave read-modify-write cycles on `run.json`. Within one process the cycles are synchronous and safe.
+- **No retention**: run directories accumulate forever; `run.json` is rewritten in full on every turn.
+- **Judge sees no source material**: evidence and citation criteria are scored on plausibility, because `grounding.txt` is not passed to the judge (it would roughly double judge cost).
+- **`/interrogate` has no findings view**: the pane's Claim Map is empty when reactions are off, and the coordinator merges findings by reading four full reports.
+- **Pane**: only the latest round is shown, there is no export or compare view, light host themes have no tuned palette, and `stragglerGraceSeconds` / `allowUnsandboxedPython` have no control.
+- **`providers.ts`** still has four near-duplicate provider loops.
