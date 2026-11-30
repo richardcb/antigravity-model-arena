@@ -1615,7 +1615,7 @@ button.sm {
   min-height: 150px;
   max-height: 45vh;
   resize: vertical;
-  font-family: var(--font-mono, ui-monospace, monospace);
+  font-family: var(--mono);
   font-size: 11px;
   line-height: 1.45;
 }
