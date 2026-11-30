@@ -173,6 +173,8 @@ export interface ViewState {
   composer: { kind: "synthesize" | "round2"; text: string } | null;
   /** Host supports ui/open-link (links in responses open through the host). */
   canOpenLinks: boolean;
+  /** Loading of the untrimmed response text (see TRIM_MARKER). */
+  fullTextStatus: "idle" | "loading" | "failed";
   /** False until the first state payload arrives from the host/server. */
   loaded: boolean;
   /** Set if connecting to the host failed; rendered as a blocking error card. */
@@ -215,6 +217,7 @@ export function createInitialViewState(): ViewState {
     seatFirstSeenMs: new Map(),
     composer: null,
     canOpenLinks: false,
+    fullTextStatus: "idle",
     loaded: false,
     connectError: null,
   };
@@ -753,6 +756,7 @@ export function computeSignature(state: ViewState, nowMs = 0): string {
   return JSON.stringify({
     loaded: state.loaded,
     connectError: state.connectError,
+    fullText: state.fullTextStatus,
     stalled: nowMs ? isStalled(run, nowMs) : false,
     reactionErrors: Object.keys(round?.reactionErrors ?? {}).length,
     updatedAt: run?.updatedAt ?? "",
@@ -1109,6 +1113,25 @@ function noKeyWarningHtml(
     return `<div class="tiny" style="color:var(--fg-2)">No key: this seat will use Antigravity's built-in Gemini instead.</div>`;
   }
   return `<div class="tiny no-key-warning" role="note">Enabled but no key: this seat will fail. Paste a key or switch it off.</div>`;
+}
+
+// ── Trimmed responses ────────────────────────────────────────────────
+/** Marker older servers append when trimming long responses in tool-result payloads. */
+export const TRIM_MARKER = "[truncated in inline view";
+
+export function isTrimmedResponse(text: string): boolean {
+  return text.includes(TRIM_MARKER);
+}
+
+function trimmedNoteHtml(state: ViewState, c: CandidateResult): string {
+  if (!isTrimmedResponse(c.response)) return "";
+  const msg =
+    state.fullTextStatus === "failed"
+      ? `Showing a trimmed preview: the full text could not be loaded, so Copy copies this preview only. The full answer is in response.md in ${
+          c.outputDir ? `<code>${esc(c.outputDir)}</code>` : "the seat's output folder"
+        }.`
+      : "Showing a trimmed preview; loading the full text…";
+  return `<div class="tiny trimmed-note" role="status">${msg}</div>`;
 }
 
 /** One-line explanation for runs that ended without a normal result. */
@@ -1581,6 +1604,7 @@ function renderCandidates(state: ViewState, deps: ViewDeps): string {
         <strong style="font-size:12px">Response</strong>
         <button class="sm" id="btn-copy-cand">${state.copiedCandidate ? "Copied ✓" : "Copy"}</button>
       </div>
+      ${trimmedNoteHtml(state, active)}
       ${active.error ? seatErrorBlock(active.error) : ""}
       <div class="md-body">${active.response ? deps.markdown(active.response) : `<p class="muted">${active.status === "failed" || active.error ? "No response: this seat failed." : "Pending response…"}</p>`}</div>
     </div>

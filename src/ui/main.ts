@@ -20,6 +20,7 @@ import {
   draftFromConfig,
   draftKeyUpdates,
   formatCost,
+  isTrimmedResponse,
   getLiveDurationMs,
   getLiveElapsedRunMs,
   isRacingCandidates,
@@ -85,6 +86,7 @@ function applyPayload(sc: Record<string, unknown> | undefined) {
 
     if (nextRun && nextRun.id !== prevRunId) {
       prevCandidateStatus.clear();
+      state.fullTextStatus = "idle";
       state.recentlyLockedLabels.clear();
     }
     // Selections (base, claim/graft checkboxes, open composer) belong to one round of one run.
@@ -258,6 +260,9 @@ function render(force = false): boolean {
   try {
     root.innerHTML = renderApp(state, Date.now(), markdownDeps);
     bindEvents();
+    if (state.tab === "candidates" && state.fullTextStatus === "idle" && isTrimmedResponse(activeCandidate()?.response ?? "")) {
+      queueMicrotask(() => void ensureFullText());
+    }
   } catch (err) {
     // renderApp never throws, but event binding or a host quirk might: never leave the pane blank.
     root.innerHTML = renderErrorCard(err);
@@ -283,6 +288,28 @@ function render(force = false): boolean {
   const mdEl = document.querySelector<HTMLElement>(".md-body");
   if (mdEl && prevMdScroll > 0) mdEl.scrollTop = prevMdScroll;
   return true;
+}
+
+// ── Full text for trimmed responses ──────────────────────────────────
+function activeCandidate() {
+  const round = latestRound(state.activeRun);
+  return round?.candidates.find((c) => c.label === state.selectedCandidateLabel) ?? round?.candidates[0];
+}
+
+/**
+ * Older servers trim responses over 24k chars in tool-result payloads. app_get_state is
+ * never trimmed, so reload through it; if the text is still trimmed, mark the view failed
+ * so the pane says it is showing a preview.
+ */
+async function ensureFullText(): Promise<void> {
+  const run = state.activeRun;
+  if (!run || !isTrimmedResponse(activeCandidate()?.response ?? "")) return;
+  if (state.fullTextStatus !== "idle") return;
+  state.fullTextStatus = "loading";
+  render(true);
+  const ok = await refreshState(run.id, true);
+  state.fullTextStatus = ok && !isTrimmedResponse(activeCandidate()?.response ?? "") ? "idle" : "failed";
+  render(true);
 }
 
 // ── Settings: draft-backed form, key save, model detection ───────────
@@ -444,11 +471,17 @@ function bindEvents() {
   });
 
   document.getElementById("btn-copy-cand")?.addEventListener("click", async () => {
-    const round = latestRound(state.activeRun);
-    const active = round?.candidates.find((c) => c.label === state.selectedCandidateLabel) ?? round?.candidates[0];
+    if (isTrimmedResponse(activeCandidate()?.response ?? "")) {
+      state.fullTextStatus = "idle"; // explicit user action: retry even after a failure
+      await ensureFullText();
+    }
+    const active = activeCandidate();
     if (!active?.response) return;
     try {
       await navigator.clipboard.writeText(active.response);
+      if (isTrimmedResponse(active.response)) {
+        showToast("Copied the trimmed preview only: the full text could not be loaded.");
+      }
       state.copiedCandidate = true;
       render(true);
       setTimeout(() => {
