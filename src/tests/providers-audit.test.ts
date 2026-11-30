@@ -11,7 +11,10 @@ import {
   normalizeGeminiFinishReason,
   normalizeOpenAiResponsesFinishReason,
   ProviderRunError,
+  isModelNotFoundError,
+  modelFamilyKey,
   parseToolCallArguments,
+  pickBestFallbackModel,
   runProviderCompletion,
 } from "../server/providers.js";
 import type { ApiProviderId } from "../shared/types.js";
@@ -502,6 +505,119 @@ test("partial spend: a model-not-found restart carries the first attempt's usage
         return true;
       }
     );
+  } finally {
+    globalThis.fetch = origFetch;
+    env.cleanup();
+  }
+});
+
+test("model fallback: family keys, strict model-not-found detection, same-tier and never-more-expensive choice", () => {
+  assert.equal(modelFamilyKey("claude-opus-5-5"), "claude-opus");
+  assert.equal(modelFamilyKey("claude-opus-4-5-20251101"), "claude-opus");
+  assert.equal(modelFamilyKey("claude-sonnet-5-5"), "claude-sonnet");
+  assert.equal(modelFamilyKey("gpt-6.2-sol"), "gpt-sol");
+  assert.equal(modelFamilyKey("gpt-5-mini"), "gpt-mini");
+  assert.equal(modelFamilyKey("gemini-3.8-flash"), "gemini-flash");
+  assert.equal(modelFamilyKey("models/gemini-4-neon"), "gemini-neon");
+  assert.equal(modelFamilyKey("grok-4.7"), "grok");
+  assert.equal(modelFamilyKey("grok-4.20-0309-non-reasoning"), "grok-non-reasoning");
+
+  // Only real "this model does not exist" responses count.
+  assert.equal(isModelNotFoundError(404, "Not Found"), false, "bare 404 (wrong URL / proxy) is not a missing model");
+  assert.equal(isModelNotFoundError(404, '{"error":{"message":"file does not exist"}}'), false);
+  assert.equal(isModelNotFoundError(404, '{"type":"error","error":{"type":"not_found_error","message":"model: claude-x"}}'), true);
+  assert.equal(isModelNotFoundError(404, "models/gemini-9 is not found for API version v1beta"), true);
+  assert.equal(isModelNotFoundError(400, '{"error":{"code":"model_not_found"}}'), true);
+  assert.equal(isModelNotFoundError(400, "The model `grok-9` does not exist or your team does not have access to it."), true);
+  assert.equal(isModelNotFoundError(400, '"thinking.type.between_tools" is not supported for this model.'), false);
+  assert.equal(isModelNotFoundError(400, "Tool 'x' does not exist"), false);
+  assert.equal(isModelNotFoundError(500, "model overloaded"), false);
+
+  // A retired cheap model is replaced within its tier, not by the flagship.
+  assert.equal(pickBestFallbackModel("gemini", ["gemini-4-neon", "gemini-3.8-flash"], "gemini-3.7-flash"), "gemini-3.8-flash");
+  assert.equal(pickBestFallbackModel("openai", ["gpt-6.2-sol", "gpt-6.2-astra"], "gpt-6-luna"), null);
+  assert.equal(pickBestFallbackModel("anthropic", ["claude-opus-5-5", "claude-fable-5-2"], "claude-sonnet-5-5"), null);
+  // Same family but a higher per-token price is refused.
+  assert.equal(pickBestFallbackModel("openai", ["gpt-5.6-sol", "gpt-6-sol"], "gpt-6.2-sol"), "gpt-6-sol");
+  assert.equal(pickBestFallbackModel("openai", ["gpt-5.6-sol"], "gpt-6.2-sol"), null);
+  // Retired models are never picked.
+  assert.equal(pickBestFallbackModel("anthropic", ["claude-opus-4-20250514"], "claude-opus-4-1"), null);
+  assert.equal(pickBestFallbackModel("openai", ["gpt-5", "gpt-5.5"], "gpt-5.4"), null);
+  assert.equal(pickBestFallbackModel("gemini", ["gemini-2.5-pro"], "gemini-2.0-pro"), null);
+});
+
+test("model fallback: no same-tier model fails clearly; a missing model after tools ran never restarts", async () => {
+  const env = withEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    const completionModels: string[] = [];
+    let discoveryCalls = 0;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/v1/models")) {
+        discoveryCalls++;
+        return json({ data: [{ id: "gpt-6.2-astra" }, { id: "gpt-6.2-sol" }] });
+      }
+      completionModels.push((JSON.parse(String(init?.body ?? "{}")) as { model: string }).model);
+      return json({ error: { message: "The model `gpt-6-luna` does not exist", code: "model_not_found" } }, 404);
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        runProviderCompletion({
+          dataDir: env.dataDir,
+          provider: "openai",
+          model: "gpt-6-luna",
+          effort: "low",
+          systemPrompt: "sys",
+          userPrompt: "hi",
+          toolsEnabled: false,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ProviderRunError);
+        assert.match(err.message, /"gpt-6-luna" is not available/);
+        assert.match(err.message, /Keys & Models/);
+        assert.equal(err.status, 404);
+        return true;
+      }
+    );
+    assert.equal(discoveryCalls, 1);
+    assert.deepEqual(completionModels, ["gpt-6-luna"], "must not silently restart on the flagship");
+
+    // Turn 1 runs a tool, turn 2 says the model is gone: fail, do not restart elsewhere.
+    discoveryCalls = 0;
+    let calls = 0;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      if (String(url).endsWith("/v1/models")) {
+        discoveryCalls++;
+        return json({ data: [{ id: "claude-opus-5" }] });
+      }
+      calls++;
+      if (calls === 1) return json(toolCallTurn("anthropic"));
+      return json({ type: "error", error: { type: "not_found_error", message: "model: claude-opus-5-5" } }, 404);
+    }) as typeof fetch;
+    await assert.rejects(
+      () =>
+        runProviderCompletion({
+          dataDir: env.dataDir,
+          provider: "anthropic",
+          model: "claude-opus-5-5",
+          effort: "low",
+          systemPrompt: "sys",
+          userPrompt: "read note.txt",
+          toolsEnabled: true,
+          workspacePath: env.ws,
+          outputDir: env.out,
+          maxToolTurns: 3,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ProviderRunError);
+        assert.match(err.message, /Anthropic HTTP 404/);
+        assert.equal(err.partialToolTrace.length, 1);
+        return true;
+      }
+    );
+    assert.equal(discoveryCalls, 0);
+    assert.equal(calls, 2);
   } finally {
     globalThis.fetch = origFetch;
     env.cleanup();

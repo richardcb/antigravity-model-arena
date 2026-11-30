@@ -115,6 +115,11 @@ export interface CandidateResult {
   stopReason?: string;
   /** True when the answer was cut off at the model's output-token limit. */
   truncated?: boolean;
+  /**
+   * Set when the configured model did not exist and a same-tier model answered
+   * instead: the model id that was asked for (`model` is the one that ran).
+   */
+  fallbackFrom?: string;
   usage: TokenUsage;
   durationMs: number;
   startedAt?: string;

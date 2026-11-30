@@ -207,9 +207,14 @@ test("#2 capProviderToolOutput preserves head, tail, and explicit omission marke
   }
 });
 
-test("#6 404 model fallback excludes failed req.model (even when top preference) and succeeds on next model", async () => {
+test("#6 404 model fallback excludes failed req.model (even when top preference) and succeeds on a same-tier model", async () => {
+  // Updated for the same-tier fallback rule: a missing Opus never becomes a Sonnet (or vice versa).
   assert.equal(
     pickBestFallbackModel("anthropic", ["claude-opus-5-5", "claude-sonnet-5-5"], "CLAUDE-OPUS-5-5"),
+    null
+  );
+  assert.equal(
+    pickBestFallbackModel("anthropic", ["claude-opus-5-5", "claude-sonnet-5-5"], "CLAUDE-SONNET-5"),
     "claude-sonnet-5-5"
   );
   assert.equal(pickBestFallbackModel("anthropic", ["claude-opus-5-5"], "claude-opus-5-5"), null);
@@ -231,7 +236,7 @@ test("#6 404 model fallback excludes failed req.model (even when top preference)
       }
       const parsed = JSON.parse(String(init?.body ?? "{}")) as { model: string };
       seenModels.push(parsed.model);
-      if (parsed.model === "claude-opus-5-5") {
+      if (parsed.model === "claude-sonnet-5") {
         return new Response(
           JSON.stringify({ error: { type: "not_found_error", message: "model_not_found" } }),
           { status: 404, headers: { "Content-Type": "application/json" } }
@@ -249,7 +254,7 @@ test("#6 404 model fallback excludes failed req.model (even when top preference)
     const res = await runProviderCompletion({
       dataDir,
       provider: "anthropic",
-      model: "claude-opus-5-5",
+      model: "claude-sonnet-5",
       effort: "low",
       systemPrompt: "sys",
       userPrompt: "hi",
@@ -257,8 +262,9 @@ test("#6 404 model fallback excludes failed req.model (even when top preference)
     });
 
     assert.equal(res.modelUsed, "claude-sonnet-5-5");
+    assert.equal(res.fallbackFrom, "claude-sonnet-5");
     assert.equal(res.text, "Recovered via fallback model.");
-    assert.deepEqual(seenModels, ["claude-opus-5-5", "claude-sonnet-5-5"]);
+    assert.deepEqual(seenModels, ["claude-sonnet-5", "claude-sonnet-5-5"]);
   } finally {
     globalThis.fetch = origFetch;
     fs.rmSync(dataDir, { recursive: true, force: true });

@@ -1,4 +1,11 @@
-import { addUsage, effectiveInputTokens, estimateCostUsd, getApiKey, zeroUsage } from "./config.js";
+import {
+  addUsage,
+  effectiveInputTokens,
+  estimateCostUsd,
+  getApiKey,
+  lookupModelPrice,
+  zeroUsage,
+} from "./config.js";
 import {
   CANDIDATE_TOOL_DEFINITIONS,
   compactMiddle,
@@ -52,6 +59,11 @@ export interface CompletionResult {
   stopReason?: string;
   /** Normalised finish reason of the final turn. */
   finishReason: FinishReason;
+  /**
+   * Set when the requested model did not exist and a same-tier model answered
+   * instead: the model id that was asked for (`modelUsed` is the one that ran).
+   */
+  fallbackFrom?: string;
   durationMs: number;
 }
 
@@ -436,35 +448,89 @@ export async function discoverProviderModels(
   }
 }
 
+/** Models the vendors have retired or announced for shutdown: never chosen as a fallback. */
+const RETIRED_FALLBACK_MODELS = new Set(["gpt-5", "gemini-2.5-pro", "claude-opus-4"]);
+
+/** Newest-first preference within a family; only orders candidates that already share the requested family. */
+const FALLBACK_PREFERENCES: Record<ApiProviderId, string[]> = {
+  anthropic: ["claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-sonnet-5-5"],
+  openai: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-sol", "gpt-5.5"],
+  xai: ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4"],
+  gemini: ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash"],
+};
+
+const SNAPSHOT_OR_ALIAS_SUFFIX = /-(\d{8}|\d{4}-\d{2}-\d{2}|latest)$/;
+
+function stripSnapshotSuffix(model: string): string {
+  return model.trim().toLowerCase().replace(/^models\//, "").replace(SNAPSHOT_OR_ALIAS_SUFFIX, "");
+}
+
+/**
+ * Family / tier key of a model id: the id with version numbers and dated
+ * snapshot suffixes removed, e.g. claude-opus-5-5 -> "claude-opus",
+ * gpt-6.2-sol -> "gpt-sol", gpt-5-mini -> "gpt-mini", gemini-3.8-flash -> "gemini-flash",
+ * grok-4.7 -> "grok". Models with the same key are the same tier.
+ */
+export function modelFamilyKey(model: string): string {
+  return stripSnapshotSuffix(model)
+    .split("-")
+    .filter((token) => token && !/^\d+(\.\d+)*$/.test(token))
+    .join("-");
+}
+
+function isMoreExpensive(candidate: string, requested: string): boolean {
+  const req = lookupModelPrice(requested);
+  const cand = lookupModelPrice(candidate);
+  if (!req.known || !cand.known) return false;
+  return cand.inputPerM > req.inputPerM || cand.outputPerM > req.outputPerM;
+}
+
+/**
+ * Picks a replacement for a model the vendor says does not exist. Only models
+ * in the same family / tier as the requested one qualify (a missing Sonnet never
+ * becomes an Opus), never one with a higher per-token price when both prices are
+ * known, and never a retired model. Returns null when nothing suitable exists.
+ */
 export function pickBestFallbackModel(
   provider: ApiProviderId,
   models: string[],
-  excludeModel?: string
+  requestedModel?: string
 ): string | null {
-  const excluded = excludeModel?.trim().toLowerCase();
-  const candidates = excluded
-    ? models.filter((m) => m.toLowerCase() !== excluded)
-    : models;
+  const requested = requestedModel?.trim();
+  if (!requested) return null;
+  const requestedLower = requested.toLowerCase();
+  const family = modelFamilyKey(requested);
+  const candidates = models.filter((m) => {
+    const lower = m.toLowerCase();
+    return (
+      lower !== requestedLower &&
+      modelFamilyKey(m) === family &&
+      !RETIRED_FALLBACK_MODELS.has(stripSnapshotSuffix(m)) &&
+      !isMoreExpensive(m, requested)
+    );
+  });
   if (!candidates.length) return null;
-  const preferences: Record<ApiProviderId, string[]> = {
-    anthropic: ["claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-4"],
-    openai: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-sol", "gpt-5.5", "gpt-5"],
-    xai: ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4"],
-    gemini: ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-pro"],
+  const prefs = FALLBACK_PREFERENCES[provider];
+  const rank = (m: string) => {
+    const idx = prefs.indexOf(stripSnapshotSuffix(m));
+    return idx >= 0 ? idx : prefs.length;
   };
-  for (const pref of preferences[provider]) {
-    const exact = candidates.find((m) => m.toLowerCase() === pref);
-    if (exact) return exact;
-    const found = candidates.find((m) => m.toLowerCase().startsWith(pref) && !m.toLowerCase().includes("healthcare") && !m.toLowerCase().includes("mini") && !m.toLowerCase().includes("nano"));
-    if (found) return found;
-  }
-  return candidates[0];
+  // Stable sort keeps the discovery order (newest id first) among unranked models.
+  return [...candidates].sort((a, b) => rank(a) - rank(b))[0];
 }
 
-function isModelNotFoundError(status: number, bodyText: string): boolean {
-  if (status === 404) return true;
+/**
+ * True only when an error response says the requested model does not exist:
+ * a vendor model_not_found code, a 404 whose body talks about a model, or a
+ * 400 saying a model does not exist / was not found. A bare 404 (wrong URL,
+ * proxy page) or any other "does not exist" is not a missing model.
+ */
+export function isModelNotFoundError(status: number, bodyText: string): boolean {
   const lower = bodyText.toLowerCase();
-  return lower.includes("model_not_found") || lower.includes("not_found_error") || lower.includes("does not exist");
+  if (lower.includes("model_not_found")) return true;
+  if (!/\bmodels?\b/.test(lower)) return false;
+  if (status === 404) return true;
+  return status === 400 && /(does not exist|not found|unknown model)/.test(lower);
 }
 
 export type AnthropicCacheControl = { type: "ephemeral" };
@@ -1965,7 +2031,9 @@ async function runGemini(
 
 /**
  * Executes a completion against Anthropic, OpenAI, xAI, or Google Gemini.
- * Automatically retries once with the best discovered model if the configured slug returns 404.
+ * If the vendor says the configured model does not exist before any tool has
+ * run, retries once on a same-tier model (recorded as `fallbackFrom`), or fails
+ * with a message telling the user to pick a model in Keys & Models.
  */
 export async function runProviderCompletion(req: CompletionRequest): Promise<CompletionResult> {
   if (req.toolsEnabled) {
@@ -1992,25 +2060,37 @@ export async function runProviderCompletion(req: CompletionRequest): Promise<Com
     return await execute(req, req.model, firstTracker);
   } catch (err) {
     const e = err as Error & { status?: number; bodyText?: string };
-    if (e.status && isModelNotFoundError(e.status, e.bodyText ?? e.message)) {
+    // Only restart on another model before any tool has run (turn 1): a restart
+    // later would redo work already paid for and could mix two models' tool runs.
+    const beforeAnyTool = firstTracker.toolTrace.length === 0 && firstTracker.turnMetrics.length === 0;
+    if (e.status && beforeAnyTool && isModelNotFoundError(e.status, e.bodyText ?? e.message)) {
       const discovered = await discoverProviderModels(req.dataDir, req.provider, true, req.signal);
       const fallback = pickBestFallbackModel(req.provider, discovered.models, req.model);
-      if (fallback && fallback.toLowerCase() !== req.model.toLowerCase()) {
-        // Whatever the first attempt spent is still owed: carry it into the retried run.
-        const priorUsage = firstTracker.usage;
-        const fallbackReq: CompletionRequest = req.onTurnProgress
-          ? { ...req, onTurnProgress: (info) => req.onTurnProgress!({ ...info, usage: addUsage(priorUsage, info.usage) }) }
-          : req;
-        const fallbackTracker = newRunTracker(fallback);
-        try {
-          const res = await execute(fallbackReq, fallback, fallbackTracker);
-          return { ...res, usage: addUsage(priorUsage, res.usage) };
-        } catch (fallbackErr) {
-          throw new ProviderRunError(fallbackErr, {
-            ...fallbackTracker,
-            usage: addUsage(priorUsage, fallbackTracker.usage),
-          });
-        }
+      if (!fallback || fallback.toLowerCase() === req.model.toLowerCase()) {
+        throw new ProviderRunError(
+          err,
+          firstTracker,
+          `${req.provider} model "${req.model}" is not available to this API key (HTTP ${e.status}), ` +
+            `and no model of the same tier was found to use instead` +
+            (discovered.error ? ` (model list failed: ${discovered.error})` : "") +
+            `. Pick an available ${req.provider} model in Keys & Models.`
+        );
+      }
+      console.error(`[arena] ${req.provider} model "${req.model}" was not found; using same-tier "${fallback}" instead.`);
+      // Whatever the first attempt spent is still owed: carry it into the retried run.
+      const priorUsage = firstTracker.usage;
+      const fallbackReq: CompletionRequest = req.onTurnProgress
+        ? { ...req, onTurnProgress: (info) => req.onTurnProgress!({ ...info, usage: addUsage(priorUsage, info.usage) }) }
+        : req;
+      const fallbackTracker = newRunTracker(fallback);
+      try {
+        const res = await execute(fallbackReq, fallback, fallbackTracker);
+        return { ...res, usage: addUsage(priorUsage, res.usage), fallbackFrom: req.model };
+      } catch (fallbackErr) {
+        throw new ProviderRunError(fallbackErr, {
+          ...fallbackTracker,
+          usage: addUsage(priorUsage, fallbackTracker.usage),
+        });
       }
     }
     throw new ProviderRunError(err, firstTracker);
