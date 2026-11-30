@@ -1442,6 +1442,16 @@ button.sm {
   gap: 8px;
 }
 
+.action-bar.composer textarea {
+  width: 100%;
+  min-height: 150px;
+  max-height: 45vh;
+  resize: vertical;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 .graft-pill-bump {
   animation: pop-in 240ms var(--ease-spring);
 }

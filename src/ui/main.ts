@@ -9,6 +9,8 @@ import {
   computeLanePct,
   computeSignature,
   applyDraftInput,
+  buildRound2Message,
+  buildSynthesisMessage,
   normalizeProviders,
   normalizeRun,
   normalizeRunSummaries,
@@ -75,11 +77,20 @@ function applyPayload(sc: Record<string, unknown> | undefined) {
   if ("activeRun" in sc) {
     const nextRun = normalizeRun(sc.activeRun);
     const prevRunId = state.activeRun?.id;
+    const prevRoundIdx = latestRound(state.activeRun)?.roundIndex;
     state.activeRun = nextRun;
 
     if (nextRun && nextRun.id !== prevRunId) {
       prevCandidateStatus.clear();
       state.recentlyLockedLabels.clear();
+    }
+    // Selections (base, claim/graft checkboxes, open composer) belong to one round of one run.
+    if (nextRun?.id !== prevRunId || latestRound(nextRun)?.roundIndex !== prevRoundIdx) {
+      if (prevRunId !== undefined) {
+        state.selectedBaseLabel = null;
+        state.selectedGraftKeys.clear();
+        state.composer = null;
+      }
     }
 
     const round = latestRound(nextRun);
@@ -164,16 +175,23 @@ async function openFileInAntigravity(absPath: string) {
   }
 }
 
-async function sendToConversation(text: string) {
-  if (state.canMessage) {
-    await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
-    showToast("Sent to Antigravity conversation.");
-  } else if (state.canUpdateContext) {
-    await app.updateModelContext({ content: [{ type: "text", text }] });
-    showToast("Attached to your next message.");
-  } else {
+async function sendToConversation(text: string): Promise<boolean> {
+  try {
+    if (state.canMessage) {
+      await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+      showToast("Sent to Antigravity conversation.");
+      return true;
+    }
+    if (state.canUpdateContext) {
+      await app.updateModelContext({ content: [{ type: "text", text }] });
+      showToast("Attached to your next message.");
+      return true;
+    }
     showToast("Open this panel inside a conversation to send actions directly.");
+  } catch (err) {
+    showToast(`Could not send: ${err instanceof Error ? err.message : String(err)}`);
   }
+  return false;
 }
 
 // ── Targeted 10Hz Live Ticker (ZERO DOM wipes!) ──────────────────────
@@ -487,32 +505,44 @@ function bindEvents() {
     state.round2Prompt = (e.target as HTMLInputElement).value;
   });
 
+  // Synthesize / Round 2 open an editable preview; nothing is sent until the user presses Send.
   document.getElementById("btn-synthesize")?.addEventListener("click", () => {
     if (!state.activeRun) return;
-    const base =
-      state.selectedBaseLabel || latestRound(state.activeRun)?.judgeVerdict?.recommendedBaseLabel || "Candidate A";
-    const grafts = Array.from(state.selectedGraftKeys);
-    const msg = [
-      `For Arena run \`${state.activeRun.id}\`: use **${base}** as the base.`,
-      grafts.length
-        ? `Fold in these selected grafts/claims:\n${grafts.map((g) => `- ${g}`).join("\n")}`
-        : "Review the losing candidates for any 1-2 high-value grafts to fold in.",
-      "Proceed with Phase E (Graft) and Phase F (Verify).",
-    ].join("\n\n");
-    void sendToConversation(msg);
+    state.composer = {
+      kind: "synthesize",
+      text: buildSynthesisMessage(state.activeRun, state.selectedBaseLabel, state.selectedGraftKeys),
+    };
+    render(true);
+    document.getElementById("composer-text")?.focus();
   });
 
   document.getElementById("btn-round2")?.addEventListener("click", () => {
     if (!state.activeRun) return;
-    const prompt = state.round2Prompt.trim() || "Resolve the contested points and produce a sharper final proposal.";
-    const selected = Array.from(state.selectedGraftKeys);
-    const msg = [
-      `Run Round 2 on Arena run \`${state.activeRun.id}\` with steering prompt: "${prompt}"`,
-      selected.length ? `Forward these selected claims as snippets:\n${selected.map((s) => `- ${s}`).join("\n")}` : "",
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-    void sendToConversation(msg);
+    state.composer = {
+      kind: "round2",
+      text: buildRound2Message(state.activeRun, state.round2Prompt, state.selectedGraftKeys),
+    };
+    render(true);
+    document.getElementById("composer-text")?.focus();
+  });
+
+  document.getElementById("composer-text")?.addEventListener("input", (e) => {
+    if (state.composer) state.composer.text = (e.target as HTMLTextAreaElement).value;
+  });
+
+  document.getElementById("btn-composer-cancel")?.addEventListener("click", () => {
+    state.composer = null;
+    render(true);
+  });
+
+  document.getElementById("btn-composer-send")?.addEventListener("click", async () => {
+    const text = state.composer?.text.trim();
+    if (!text) return;
+    const ok = await sendToConversation(text);
+    if (ok) {
+      state.composer = null;
+      render(true);
+    }
   });
 }
 
