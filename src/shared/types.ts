@@ -117,6 +117,8 @@ export interface PeerReaction {
   type: ReactionType;
   quote: string;
   comment: string;
+  /** False when the quote could not be found word-for-word in the target's answer. */
+  verbatim?: boolean;
 }
 
 export interface ClaimMapEntry {
@@ -125,6 +127,8 @@ export interface ClaimMapEntry {
   strongestReaction: ReactionType;
   originatorLabel: string;
   quote: string;
+  /** False when the quote was not found word-for-word in the originator's answer. */
+  quoteVerbatim?: boolean;
   reactions: Array<{
     fromLabel: string;
     type: ReactionType;

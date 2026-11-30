@@ -332,6 +332,7 @@ export function buildClaimMap(reactions: PeerReaction[]): ClaimMapEntry[] {
         strongestReaction: r.type,
         originatorLabel: r.targetLabel,
         quote: normQuote,
+        ...(r.verbatim === false ? { quoteVerbatim: false } : {}),
         reactions: [{ fromLabel: r.fromLabel, type: r.type, comment: r.comment }],
       });
     } else {
@@ -845,6 +846,17 @@ export function submitNativeCandidate(opts: {
   return run;
 }
 
+/** Whitespace-, quote- and ellipsis-insensitive form used to check that a quote is verbatim. */
+export function normalizeForQuoteMatch(text: string): string {
+  return text
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/\s+/g, " ")
+    .replace(/(\.\.\.|\u2026)\s*$/, "")
+    .trim()
+    .toLowerCase();
+}
+
 const VALID_REACTION_TYPES = new Set<ReactionType>(["KEEP", "EXPLORE", "CHALLENGE", "CORE", "SHIFT"]);
 
 /**
@@ -995,6 +1007,7 @@ Rules:
       const userPrompt = `Task:\n${taskText}\n\nYour own label is ${reactor.label}. Here are the other candidates' responses:\n\n${peerText}\n\nReturn your peer reactions as strict JSON matching the requested schema.`;
       const target = resolveReactionTarget(reactor.provider, reactor.model);
       const validPeerLabels = new Set(peers.map((p) => p.label));
+      const peerTextByLabel = new Map(peers.map((p) => [p.label, normalizeForQuoteMatch(p.response)]));
 
       const attemptReactions = async (model: string, effort: ReasoningEffort): Promise<PeerReaction[]> => {
         const completion = await runProviderCompletion({
@@ -1035,6 +1048,9 @@ Rules:
           if (!VALID_REACTION_TYPES.has(type)) continue;
           if (!validPeerLabels.has(targetLabel)) continue;
           if (!quote) continue;
+          // Reviewers are asked for verbatim quotes; record whether this one really is,
+          // so a paraphrase or an invented quote is visible rather than trusted.
+          const verbatim = (peerTextByLabel.get(targetLabel) ?? "").includes(normalizeForQuoteMatch(quote));
           extracted.push({
             id: `rx_${crypto.randomBytes(3).toString("hex")}`,
             fromLabel: reactor.label,
@@ -1042,6 +1058,7 @@ Rules:
             type,
             quote: quote.slice(0, 300),
             comment: comment.slice(0, 400),
+            ...(verbatim ? {} : { verbatim: false }),
           });
         }
 
@@ -1347,7 +1364,9 @@ async function runCrossJudge(opts: {
           .slice(0, 16)
           .map(
             (cm) =>
-              `- [${cm.bucket} / ${cm.strongestReaction}] ${cm.originatorLabel}: "${cm.quote}" -> ${cm.reactions
+              `- [${cm.bucket} / ${cm.strongestReaction}] ${cm.originatorLabel}: "${cm.quote}"${
+                cm.quoteVerbatim === false ? " (reviewer's paraphrase: these words do not appear in that answer)" : ""
+              } -> ${cm.reactions
                 .map((r) => `${r.fromLabel} (${r.type}): ${r.comment}`)
                 .join(" | ")}`
           )

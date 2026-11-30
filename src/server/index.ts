@@ -158,7 +158,11 @@ function summarizeRunForModel(run: ArenaRun): string {
         const items = latest.claimMap.filter((cm) => cm.bucket === bucket);
         lines.push(`#### ${bucket} (${items.length})`);
         for (const cm of items.slice(0, 6)) {
-          lines.push(`- [${cm.id}] ${cm.originatorLabel}: "${cm.quote}"`);
+          lines.push(
+            `- [${cm.id}] ${cm.originatorLabel}: "${cm.quote}"${
+              cm.quoteVerbatim === false ? " (not found word-for-word in that answer; check before relying on it)" : ""
+            }`
+          );
           for (const rx of cm.reactions) {
             lines.push(`  - ${rx.fromLabel} · ${rx.type}: ${rx.comment}`);
           }

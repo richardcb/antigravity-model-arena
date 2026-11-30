@@ -86,7 +86,9 @@ export class RunStore {
     if (!fs.existsSync(target)) return null;
     try {
       return JSON.parse(fs.readFileSync(target, "utf8")) as ArenaRun;
-    } catch {
+    } catch (err) {
+      // Distinguish a damaged file from a missing run in the server log.
+      console.error(`[arena] run.json for "${runId}" could not be read (${err instanceof Error ? err.message : String(err)})`);
       return null;
     }
   }
@@ -94,10 +96,26 @@ export class RunStore {
   listRuns(limit = 30): RunSummary[] {
     if (!fs.existsSync(this.runsRoot)) return [];
     const entries = fs.readdirSync(this.runsRoot, { withFileTypes: true });
-    const runs: ArenaRun[] = [];
+    // The side pane polls this every couple of seconds. Order run directories by
+    // run.json modification time (saveRun rewrites it on every update) and parse
+    // only the newest ones, instead of parsing every run ever recorded.
+    const byRecency: Array<{ name: string; mtimeMs: number }> = [];
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      const run = this.loadRun(entry.name);
+      try {
+        byRecency.push({
+          name: entry.name,
+          mtimeMs: fs.statSync(path.join(this.runsRoot, entry.name, "run.json")).mtimeMs,
+        });
+      } catch {
+        // no run.json yet (or unreadable): not a listable run
+      }
+    }
+    byRecency.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const runs: ArenaRun[] = [];
+    for (const { name } of byRecency) {
+      if (runs.length >= limit) break;
+      const run = this.loadRun(name);
       if (run) runs.push(run);
     }
     runs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));

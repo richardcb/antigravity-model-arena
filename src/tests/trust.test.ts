@@ -330,6 +330,9 @@ test("concurrent judge and reaction requests each make one set of provider calls
     assert.equal(r1, r2, "the second call joined the first");
     assert.deepEqual(mock.calls, { anthropic: 1, openai: 1 });
     assert.equal(r1.rounds[0].reactions.length, 2);
+    // "Answer from" appears in every seat's text, so these quotes are verbatim.
+    assert.ok(r1.rounds[0].reactions.every((r) => r.verbatim !== false));
+    assert.ok(r1.rounds[0].claimMap.every((c) => c.quoteVerbatim !== false));
 
     const [j1, j2] = await Promise.all([
       executeCrossJudge({ dataDir, store, runId: run.id, judgeProvider: "anthropic" }),
@@ -468,6 +471,39 @@ test("markInterruptedRuns ends runs orphaned by a dead server and leaves live on
     assert.equal(after.rounds[0].candidates[1].status, "completed", "finished seats are kept");
     assert.equal(store.loadRun(live.id)!.status, "running_judge");
   } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("a reaction quote that does not appear in the target's answer is flagged as not verbatim", async () => {
+  const dataDir = mkTmp("trust-verbatim-");
+  const store = new RunStore(dataDir);
+  const run = await makeTwoSeatRun(dataDir, store);
+  completeSeats(store, run);
+  const labels = run.rounds[0].candidates.map((c) => c.label);
+  const other = (provider: string) =>
+    labels.find((l) => l !== run.rounds[0].candidates.find((c) => c.provider === provider)!.label)!;
+  const mock = installFetch({
+    anthropic: () =>
+      anthropicText(
+        JSON.stringify({
+          reactions: [
+            { targetLabel: other("anthropic"), type: "CHALLENGE", quote: "We should delete the audit log.", comment: "risky" },
+            { targetLabel: other("anthropic"), type: "KEEP", quote: "  answer   FROM  ", comment: "fine" },
+          ],
+        })
+      ),
+    openai: () => openaiText(JSON.stringify({ reactions: [{ targetLabel: other("openai"), type: "KEEP", quote: "Answer from", comment: "ok" }] })),
+  });
+  try {
+    const updated = await executePeerReactions({ dataDir, store, runId: run.id });
+    const invented = updated.rounds[0].reactions.find((r) => r.quote.includes("audit log"))!;
+    assert.equal(invented.verbatim, false);
+    const real = updated.rounds[0].reactions.filter((r) => !r.quote.includes("audit log"));
+    assert.ok(real.every((r) => r.verbatim === undefined), "whitespace and case differences still count as verbatim");
+    assert.equal(updated.rounds[0].claimMap.find((c) => c.quote.includes("audit log"))?.quoteVerbatim, false);
+  } finally {
+    mock.restore();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
