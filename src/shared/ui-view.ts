@@ -1217,6 +1217,27 @@ function renderCandidates(state: ViewState, deps: ViewDeps): string {
   `;
 }
 
+export function modelControlHtml(p: ApiProviderId, name: string, model: string, detected: string[]): string {
+  const listId = `models-${p}`;
+  const unique = [...new Set(detected)];
+  return `<input type="text" id="model-input-${p}" data-draft="model:${p}" value="${esc(model)}" placeholder="Model ID" aria-label="${esc(
+    name
+  )} model" autocomplete="off" spellcheck="false"${unique.length ? ` list="${listId}"` : ""} />${
+    unique.length
+      ? `<datalist id="${listId}">${unique.map((m) => `<option value="${esc(m)}"></option>`).join("")}</datalist>`
+      : ""
+  }`;
+}
+
+export function modelHintHtml(model: string, detected: string[]): string {
+  const unique = [...new Set(detected)];
+  if (!unique.length) return "";
+  const notListed = model.trim() !== "" && !unique.includes(model.trim());
+  return `<div class="tiny model-hint">${unique.length} live model${unique.length === 1 ? "" : "s"} detected — clear the field or type to filter${
+    notListed ? ". Current ID is not in the detected list (alias or unlisted model); it is kept as typed." : "."
+  }</div>`;
+}
+
 function renderSettings(state: ViewState): string {
   const draft = state.settingsDraft ?? draftFromConfig(state.config, state.providers);
   const provMap = Object.fromEntries(state.providers.map((p) => [p.provider, p]));
@@ -1241,12 +1262,10 @@ function renderSettings(state: ViewState): string {
         : `<span class="pill danger" data-provider-badge="${p}">Missing</span>`;
 
       const discovered = state.discoveredModels[p];
-      const modelControl = discovered?.models?.length
-        ? `<select id="model-select-${p}" data-draft="model:${p}">${discovered.models
-            .slice(0, 40)
-            .map((m) => `<option value="${esc(m)}" ${pd.model === m ? "selected" : ""}>${esc(m)}</option>`)
-            .join("")}</select>`
-        : `<input type="text" id="model-input-${p}" data-draft="model:${p}" value="${esc(pd.model)}" placeholder="Model ID" />`;
+      const detected = Array.isArray(discovered?.models) ? discovered!.models.filter((m) => typeof m === "string") : [];
+      // Free-text input + <datalist>: the configured (or drafted) model is always the value,
+      // detected IDs are suggestions only, and any ID can still be typed. Never silently changes.
+      const modelControl = modelControlHtml(p, name, pd.model, detected);
 
       return `
         <div class="provider-card ${enabled ? "" : "is-disabled"}" data-provider-card="${p}" data-configured="${st?.configured ? "1" : "0"}">
@@ -1280,6 +1299,7 @@ function renderSettings(state: ViewState): string {
                   .join("")}
               </select>
             </div>
+            ${modelHintHtml(pd.model, detected)}
             ${discovered?.error ? `<div class="tiny" style="color:var(--danger)">${esc(discovered.error)}</div>` : ""}
           </div>
         </div>
