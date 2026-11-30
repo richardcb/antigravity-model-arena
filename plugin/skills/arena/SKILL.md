@@ -32,7 +32,7 @@ Every lifecycle tool answers with an `Action:` line. Follow it:
 | `wait_timer` | Pipeline running in the background | Schedule one timer, end your turn |
 | `submit_native` | API seats done, native Gemini seat pending | `arena_submit_candidate`, then `arena_run_pipeline` |
 | `rerun_needed` | The server restarted mid-run | Call `arena_run_pipeline` again; finished seats are kept and not re-billed |
-| `stop` | Fewer than two usable answers | Report the per-seat errors to the user |
+| `stop` | The user cancelled, or fewer than two answers are usable | Report what finished and the per-seat errors; start nothing further |
 
 Results stay **blinded** until the user clicks Reveal in the side pane: seats appear as `Candidate A–D`, per-seat cost is hidden, and vendor names in errors read `[vendor]`. Work from the labels.
 
