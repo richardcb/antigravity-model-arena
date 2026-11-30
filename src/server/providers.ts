@@ -40,6 +40,13 @@ export interface CompletionRequest {
   maxToolTurns?: number;
   pythonTimeoutMs?: number;
   signal?: AbortSignal;
+  /**
+   * Called with the number of answer characters received so far while a long
+   * turn streams (final synthesis / grounded turns), for a live progress display.
+   */
+  onTextProgress?: (charsSoFar: number) => void;
+  /** Idle timeout for streamed turns (default STREAM_IDLE_TIMEOUT_MS, 90 s). */
+  streamIdleTimeoutMs?: number;
   onTurnProgress?: (info: {
     modelUsed: string;
     usage: TokenUsage;
@@ -64,6 +71,11 @@ export interface CompletionResult {
    * instead: the model id that was asked for (`modelUsed` is the one that ran).
    */
   fallbackFrom?: string;
+  /**
+   * True when the caller's signal (deadline / cancel) cut a streamed answer
+   * short: `text` holds what was received, finishReason is "length".
+   */
+  partial?: boolean;
   durationMs: number;
 }
 
@@ -255,6 +267,13 @@ export interface TransientRetryOptions {
   baseDelayMs?: number;
   /** Network errors are retried only if the attempt failed faster than this (default 10 s). */
   networkRetryWindowMs?: number;
+  /**
+   * Streaming: replace the total timeout with an idle watchdog (no bytes for this
+   * long aborts). The live watchdog is exposed through `watchdog` so the caller
+   * can bump it while reading the body.
+   */
+  idleTimeoutMs?: number;
+  watchdog?: { current?: IdleWatchdog };
 }
 
 const NON_RETRYABLE_TIMEOUT_NAMES = new Set([
@@ -311,13 +330,22 @@ export async function fetchWithTransientRetry(
 
     let res: Response;
     const attemptStarted = Date.now();
+    let watchdog: IdleWatchdog | undefined;
     try {
-      const fetchSignal = makeFetchSignal(opts.timeoutMs, opts.signal);
+      let fetchSignal: AbortSignal;
+      if (opts.idleTimeoutMs) {
+        watchdog = new IdleWatchdog(opts.idleTimeoutMs);
+        if (opts.watchdog) opts.watchdog.current = watchdog;
+        fetchSignal = opts.signal ? AbortSignal.any([watchdog.signal, opts.signal]) : watchdog.signal;
+      } else {
+        fetchSignal = makeFetchSignal(opts.timeoutMs, opts.signal);
+      }
       res = await fetch(url, {
         ...initFactory(fetchSignal),
         signal: fetchSignal,
       });
     } catch (err) {
+      watchdog?.stop();
       if (
         opts.signal?.aborted ||
         isTimeoutOrAbortError(err) ||
@@ -333,6 +361,7 @@ export async function fetchWithTransientRetry(
     if (!TRANSIENT_HTTP_STATUSES.has(res.status) || attempt >= maxRetries) {
       return res;
     }
+    watchdog?.stop();
 
     const retryAfterMs = parseRetryAfterMs(res);
     await res.text().catch(() => "");
@@ -379,6 +408,716 @@ export async function parseProviderJson<T>(provider: string, res: Response): Pro
     throw err;
   }
   return parsed as T;
+}
+
+// ---------------------------------------------------------------------------
+// Streaming (SSE) for long turns
+// ---------------------------------------------------------------------------
+
+/** A streamed turn is aborted when no bytes arrive for this long (replaces the total-request timeout). */
+export const STREAM_IDLE_TIMEOUT_MS = 90_000;
+
+/**
+ * On the non-streaming path for a turn that would have streamed (fallback, or
+ * streaming switched off), max_tokens is capped so the single request can
+ * finish inside its timeout (~100 tok/s Claude in 240 s, ~70 tok/s Grok in 280 s).
+ */
+export const NON_STREAMING_MAX_TOKENS_CAP: Partial<Record<ApiProviderId, number>> = {
+  anthropic: 20_000,
+  xai: 18_000,
+};
+
+/**
+ * Raw stop reason reported for a streamed answer cut short by the caller's
+ * signal (deadline / cancel). Orchestration's truncation check already treats
+ * "incomplete" as cut off; the result also carries finishReason "length" and partial: true.
+ */
+export const PARTIAL_STOP_REASON = "incomplete";
+
+const streamingDisabledProviders = new Set<ApiProviderId>();
+
+/** False when ARENA_DISABLE_STREAMING=1, or after a stream protocol failure for this provider. */
+export function isStreamingEnabled(provider: ApiProviderId): boolean {
+  const kill = process.env.ARENA_DISABLE_STREAMING?.trim().toLowerCase();
+  if (kill === "1" || kill === "true") return false;
+  return !streamingDisabledProviders.has(provider);
+}
+
+/** Test hook: forget any "streaming is off for this provider" decisions. */
+export function resetStreamingStateForTests(): void {
+  streamingDisabledProviders.clear();
+}
+
+function disableStreamingForProcess(provider: ApiProviderId, reason: string): void {
+  if (streamingDisabledProviders.has(provider)) return;
+  streamingDisabledProviders.add(provider);
+  console.error(
+    `[arena] ${provider}: streaming turned off for the rest of this process (${reason}); using non-streaming requests.`
+  );
+}
+
+class StreamProtocolError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StreamProtocolError";
+  }
+}
+
+/** Aborts its signal when bump() has not been called for `ms`. */
+export class IdleWatchdog {
+  private readonly controller = new AbortController();
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  timedOut = false;
+
+  constructor(private readonly ms: number) {
+    this.bump();
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  bump(): void {
+    if (this.controller.signal.aborted) return;
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timedOut = true;
+      this.controller.abort(
+        new DOMException(`no data from the provider for ${Math.round(this.ms / 1000)} s`, "TimeoutError")
+      );
+    }, this.ms);
+  }
+
+  stop(): void {
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+}
+
+export interface SseEvent {
+  event?: string;
+  data: string;
+}
+
+function readWithAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    reader.read().then(
+      (r) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(r);
+      },
+      (e) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(e);
+      }
+    );
+  });
+}
+
+/** Minimal Server-Sent Events parser over a fetch body. */
+export async function* iterateSseEvents(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  onBytes?: () => void
+): AsyncGenerator<SseEvent> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  let dataLines: string[] = [];
+  let eventName: string | undefined;
+  let finished = false;
+
+  function* takeLines(flush: boolean): Generator<SseEvent> {
+    for (;;) {
+      const idx = buf.indexOf("\n");
+      if (idx < 0) {
+        if (!flush || !buf) return;
+      }
+      let line = idx >= 0 ? buf.slice(0, idx) : buf;
+      buf = idx >= 0 ? buf.slice(idx + 1) : "";
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      if (line === "") {
+        if (dataLines.length) yield { event: eventName, data: dataLines.join("\n") };
+        dataLines = [];
+        eventName = undefined;
+        continue;
+      }
+      if (line.startsWith(":")) continue;
+      const colon = line.indexOf(":");
+      const field = colon >= 0 ? line.slice(0, colon) : line;
+      let value = colon >= 0 ? line.slice(colon + 1) : "";
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "data") dataLines.push(value);
+      else if (field === "event") eventName = value;
+    }
+  }
+
+  try {
+    for (;;) {
+      const { done, value } = await readWithAbort(reader, signal);
+      if (done) break;
+      onBytes?.();
+      buf += decoder.decode(value, { stream: true });
+      yield* takeLines(false);
+    }
+    finished = true;
+    buf += decoder.decode();
+    yield* takeLines(true);
+    if (dataLines.length) yield { event: eventName, data: dataLines.join("\n") };
+  } finally {
+    if (!finished) reader.cancel().catch(() => {});
+    else reader.releaseLock();
+  }
+}
+
+interface StreamAssembler<T> {
+  /** Throws StreamProtocolError for unparseable events, a plain Error for vendor error events. */
+  onEvent(ev: SseEvent): void;
+  /** True once the vendor's end-of-response event has been seen. */
+  sawTerminal(): boolean;
+  hasUsage(): boolean;
+  textLength(): number;
+  /** The turn in the same shape as the vendor's non-streaming JSON response. */
+  build(partial: boolean, estimatedInputTokens: number): { data: T; usageEstimated: boolean };
+}
+
+function parseStreamJson(provider: string, data: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    throw new StreamProtocolError(`${provider} stream event is not JSON: ${data.slice(0, 120)}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new StreamProtocolError(`${provider} stream event is not a JSON object: ${data.slice(0, 120)}`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function vendorStreamError(provider: string, err: unknown): Error {
+  let detail: string;
+  if (typeof err === "string") detail = err;
+  else if (err && typeof err === "object") {
+    const rec = err as { type?: unknown; message?: unknown; code?: unknown };
+    detail = [rec.type ?? rec.code, rec.message].filter((x) => typeof x === "string" && x).join(": ");
+    if (!detail) detail = JSON.stringify(err).slice(0, 300);
+  } else detail = String(err);
+  return new Error(`${provider} stream error: ${detail}`);
+}
+
+const estimateTokensFromChars = (chars: number) => Math.ceil(chars / 4);
+
+interface AnthropicContentBlock {
+  type: string;
+  text?: string;
+  id?: string;
+  name?: string;
+  input?: Record<string, unknown>;
+  [k: string]: unknown;
+}
+
+interface AnthropicResponse {
+  content?: AnthropicContentBlock[];
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+  };
+  stop_reason?: string;
+}
+
+function mergeNumericFields(target: Record<string, number>, src: unknown): boolean {
+  if (!src || typeof src !== "object") return false;
+  let any = false;
+  for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+    if (typeof v === "number" && Number.isFinite(v)) {
+      target[k] = v;
+      any = true;
+    }
+  }
+  return any;
+}
+
+/** Anthropic Messages SSE: message_start / content_block_* / message_delta / message_stop. */
+function createAnthropicStreamAssembler(): StreamAssembler<AnthropicResponse> {
+  const blocks: Array<AnthropicContentBlock & { _json?: string }> = [];
+  const usage: Record<string, number> = {};
+  let usageSeen = false;
+  let stopReason: string | undefined;
+  let terminal = false;
+  let textLen = 0;
+  return {
+    onEvent(ev) {
+      if (!ev.data.trim()) return;
+      const d = parseStreamJson("Anthropic", ev.data) as {
+        type?: string;
+        index?: number;
+        message?: { usage?: unknown };
+        content_block?: AnthropicContentBlock;
+        delta?: { type?: string; text?: string; partial_json?: string; thinking?: string; signature?: string; stop_reason?: string };
+        usage?: unknown;
+        error?: unknown;
+      };
+      const idx = typeof d.index === "number" ? d.index : 0;
+      switch (d.type) {
+        case "message_start":
+          usageSeen = mergeNumericFields(usage, d.message?.usage) || usageSeen;
+          break;
+        case "content_block_start": {
+          const block = { ...(d.content_block ?? { type: "text" }) } as AnthropicContentBlock & { _json?: string };
+          if (block.type === "text") {
+            block.text = typeof block.text === "string" ? block.text : "";
+            textLen += block.text.length;
+          }
+          blocks[idx] = block;
+          break;
+        }
+        case "content_block_delta": {
+          const block = (blocks[idx] ??= { type: d.delta?.type === "text_delta" ? "text" : "unknown" });
+          const delta = d.delta ?? {};
+          if (delta.type === "text_delta" && typeof delta.text === "string") {
+            block.text = (block.text ?? "") + delta.text;
+            textLen += delta.text.length;
+          } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+            block._json = (block._json ?? "") + delta.partial_json;
+          } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+            block.thinking = String(block.thinking ?? "") + delta.thinking;
+          } else if (delta.type === "signature_delta" && typeof delta.signature === "string") {
+            block.signature = delta.signature;
+          }
+          break;
+        }
+        case "content_block_stop": {
+          const block = blocks[idx];
+          if (block && block._json !== undefined) {
+            try {
+              block.input = block._json ? (JSON.parse(block._json) as Record<string, unknown>) : {};
+            } catch {
+              block.input = {};
+            }
+            delete block._json;
+          }
+          break;
+        }
+        case "message_delta":
+          if (typeof d.delta?.stop_reason === "string") stopReason = d.delta.stop_reason;
+          usageSeen = mergeNumericFields(usage, d.usage) || usageSeen;
+          break;
+        case "message_stop":
+          terminal = true;
+          break;
+        case "error":
+          throw vendorStreamError("Anthropic", d.error);
+        default:
+          break; // ping and future event types
+      }
+    },
+    sawTerminal: () => terminal,
+    hasUsage: () => usageSeen,
+    textLength: () => textLen,
+    build(partial, estimatedInputTokens) {
+      const content = blocks.filter(Boolean).map(({ _json: _ignored, ...b }) => b);
+      const u = { ...usage };
+      let usageEstimated = false;
+      if (partial) {
+        const textChars = content.reduce((n, b) => n + (typeof b.text === "string" ? b.text.length : 0), 0);
+        if (!u.output_tokens || u.output_tokens < estimateTokensFromChars(textChars)) {
+          u.output_tokens = estimateTokensFromChars(textChars);
+          usageEstimated = true;
+        }
+        if (!u.input_tokens && !u.cache_read_input_tokens && !u.cache_creation_input_tokens) {
+          u.input_tokens = estimatedInputTokens;
+          usageEstimated = true;
+        }
+      }
+      return {
+        data: { content, usage: u, ...(stopReason && !partial ? { stop_reason: stopReason } : {}) },
+        usageEstimated,
+      };
+    },
+  };
+}
+
+interface OpenAiResponsesResponse {
+  id?: string;
+  status?: string;
+  error?: { message?: string; code?: string } | string | null;
+  incomplete_details?: { reason?: string } | null;
+  output_text?: string;
+  output?: Array<{
+    type: string;
+    call_id?: string;
+    name?: string;
+    arguments?: string;
+    content?: Array<{ type: string; text?: string }>;
+  }>;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    input_tokens_details?: { cached_tokens?: number };
+    output_tokens_details?: { reasoning_tokens?: number };
+  };
+}
+
+function responsesOutputText(r: OpenAiResponsesResponse): string {
+  let text = "";
+  for (const item of r.output ?? []) {
+    if (item.type === "message" && Array.isArray(item.content)) {
+      for (const part of item.content) {
+        if ((part.type === "output_text" || part.type === "text") && part.text) text += part.text;
+      }
+    }
+  }
+  return text;
+}
+
+/** OpenAI Responses SSE: response.output_text.delta ... response.completed | incomplete | failed. */
+function createOpenAiResponsesStreamAssembler(): StreamAssembler<OpenAiResponsesResponse> {
+  let text = "";
+  let id: string | undefined;
+  let finalResponse: OpenAiResponsesResponse | undefined;
+  return {
+    onEvent(ev) {
+      const raw = ev.data.trim();
+      if (!raw || raw === "[DONE]") return;
+      const d = parseStreamJson("openai", raw) as {
+        type?: string;
+        delta?: unknown;
+        response?: OpenAiResponsesResponse;
+        message?: unknown;
+        code?: unknown;
+        error?: unknown;
+      };
+      const type = d.type ?? ev.event;
+      if (type === "response.output_text.delta" && typeof d.delta === "string") {
+        text += d.delta;
+      } else if (type === "response.created" || type === "response.in_progress") {
+        if (typeof d.response?.id === "string") id = d.response.id;
+      } else if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") {
+        if (!d.response || typeof d.response !== "object") {
+          throw new StreamProtocolError(`openai ${type} event without a response object`);
+        }
+        finalResponse = d.response;
+      } else if (type === "error") {
+        throw vendorStreamError("openai", d.error ?? { code: d.code, message: d.message });
+      }
+    },
+    sawTerminal: () => finalResponse !== undefined,
+    hasUsage: () => Boolean(finalResponse?.usage),
+    textLength: () => text.length,
+    build(partial, estimatedInputTokens) {
+      if (finalResponse && !partial) {
+        const data: OpenAiResponsesResponse = { ...finalResponse };
+        // Some servers omit output on the terminal event; rebuild it from the deltas.
+        if (!responsesOutputText(data) && !data.output_text && text) {
+          data.output = [...(data.output ?? []), { type: "message", content: [{ type: "output_text", text }] }];
+        }
+        return { data, usageEstimated: false };
+      }
+      return {
+        data: {
+          id,
+          status: "incomplete",
+          incomplete_details: { reason: "interrupted" },
+          output: [{ type: "message", content: [{ type: "output_text", text }] }],
+          usage: { input_tokens: estimatedInputTokens, output_tokens: estimateTokensFromChars(text.length) },
+        },
+        usageEstimated: true,
+      };
+    },
+  };
+}
+
+interface ChatCompletionsResponse {
+  choices?: Array<{
+    finish_reason?: string | null;
+    message?: {
+      content?: string | null;
+      tool_calls?: Array<{
+        id: string;
+        type: string;
+        function: { name: string; arguments: string };
+      }>;
+    };
+  }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    prompt_tokens_details?: { cached_tokens?: number };
+    completion_tokens_details?: { reasoning_tokens?: number };
+    cost_in_usd_ticks?: number;
+  };
+}
+
+/**
+ * xAI Chat Completions SSE: `data: {choices:[{delta:{content}}]}` chunks, a
+ * chunk with finish_reason, a usage chunk (stream_options.include_usage), then `data: [DONE]`.
+ */
+function createChatCompletionsStreamAssembler(provider: string): StreamAssembler<ChatCompletionsResponse> {
+  let text = "";
+  let finishReason: string | undefined;
+  let usage: ChatCompletionsResponse["usage"];
+  let done = false;
+  return {
+    onEvent(ev) {
+      const raw = ev.data.trim();
+      if (!raw) return;
+      if (raw === "[DONE]") {
+        done = true;
+        return;
+      }
+      const d = parseStreamJson(provider, raw) as {
+        choices?: Array<{ delta?: { content?: unknown }; finish_reason?: unknown }>;
+        usage?: ChatCompletionsResponse["usage"] | null;
+        error?: unknown;
+      };
+      if (d.error) throw vendorStreamError(provider, d.error);
+      for (const choice of d.choices ?? []) {
+        if (typeof choice.delta?.content === "string") text += choice.delta.content;
+        if (typeof choice.finish_reason === "string" && choice.finish_reason) finishReason = choice.finish_reason;
+      }
+      if (d.usage && typeof d.usage === "object") usage = d.usage;
+    },
+    sawTerminal: () => done || finishReason !== undefined,
+    hasUsage: () => usage !== undefined,
+    textLength: () => text.length,
+    build(partial, estimatedInputTokens) {
+      let u = usage;
+      let usageEstimated = false;
+      if (partial && !u) {
+        u = { prompt_tokens: estimatedInputTokens, completion_tokens: estimateTokensFromChars(text.length) };
+        usageEstimated = true;
+      }
+      return {
+        data: {
+          choices: [{ finish_reason: partial ? null : finishReason ?? null, message: { content: text } }],
+          ...(u ? { usage: u } : {}),
+        },
+        usageEstimated,
+      };
+    },
+  };
+}
+
+/** Gemini streamGenerateContent?alt=sse: each event is a partial GenerateContentResponse. */
+function createGeminiStreamAssembler(): StreamAssembler<GeminiResponse> {
+  let text = "";
+  const otherParts: Array<Record<string, unknown>> = [];
+  let finishReason: string | undefined;
+  let blockReason: string | undefined;
+  let usage: GeminiResponse["usageMetadata"];
+  return {
+    onEvent(ev) {
+      const raw = ev.data.trim();
+      if (!raw) return;
+      const d = parseStreamJson("gemini", raw) as GeminiResponse & { error?: unknown };
+      if (d.error) throw vendorStreamError("gemini", d.error);
+      const cand = d.candidates?.[0];
+      for (const part of cand?.content?.parts ?? []) {
+        if (typeof part.text === "string" && !part.thought) text += part.text;
+        else otherParts.push(part as Record<string, unknown>);
+      }
+      if (typeof cand?.finishReason === "string" && cand.finishReason) finishReason = cand.finishReason;
+      if (typeof d.promptFeedback?.blockReason === "string") blockReason = d.promptFeedback.blockReason;
+      if (d.usageMetadata) usage = d.usageMetadata;
+    },
+    sawTerminal: () => finishReason !== undefined || blockReason !== undefined,
+    hasUsage: () => usage !== undefined,
+    textLength: () => text.length,
+    build(partial, estimatedInputTokens) {
+      let u = usage;
+      let usageEstimated = false;
+      if (partial) {
+        const estOut = estimateTokensFromChars(text.length);
+        if (!u || (u.candidatesTokenCount ?? 0) < estOut) {
+          u = { ...(u ?? {}), candidatesTokenCount: estOut };
+          if (!u.promptTokenCount) u.promptTokenCount = estimatedInputTokens;
+          usageEstimated = true;
+        }
+      }
+      const parts: GeminiPart[] = [...(text ? [{ text }] : []), ...(otherParts as GeminiPart[])];
+      return {
+        data: {
+          candidates: [{ ...(finishReason && !partial ? { finishReason } : {}), content: { role: "model", parts } }],
+          ...(blockReason ? { promptFeedback: { blockReason } } : {}),
+          ...(u ? { usageMetadata: u } : {}),
+        },
+        usageEstimated,
+      };
+    },
+  };
+}
+
+async function providerHttpError(label: string, res: Response): Promise<Error> {
+  const errText = await res.text().catch(() => "");
+  const err = new Error(`${label} HTTP ${res.status}: ${errText.slice(0, 400)}`) as Error & {
+    status?: number;
+    bodyText?: string;
+  };
+  err.status = res.status;
+  err.bodyText = errText;
+  return err;
+}
+
+/** One provider turn, possibly streamed; `data` always has the non-streaming response shape. */
+export interface ProviderTurnResponse<T> {
+  data: T;
+  /** True when the turn's text arrived over SSE. */
+  streamed: boolean;
+  /** True when the caller's signal cut the stream short and `data` holds the text received so far. */
+  partial: boolean;
+  /** True when (some of) the turn's token counts were estimated from text length. */
+  usageEstimated: boolean;
+}
+
+/** "stream": the SSE request; "fallback": non-streaming for a turn that would have streamed; "plain": a normal non-streaming turn. */
+type TurnRequestMode = "stream" | "fallback" | "plain";
+
+interface ProviderTurnRequest<T> {
+  req: CompletionRequest;
+  provider: ApiProviderId;
+  /** Prefix for error messages and JSON parsing ("Anthropic", "openai", "xai", "gemini"). */
+  label: string;
+  url: string;
+  streamUrl?: string;
+  headers: Record<string, string>;
+  buildBody: (mode: TurnRequestMode) => Record<string, unknown>;
+  /** Total-request timeout for non-streaming requests. */
+  timeoutMs: number;
+  /** Whether this turn should stream (final synthesis or grounded turn, not JSON mode). */
+  wantStream: boolean;
+  createAssembler: () => StreamAssembler<T>;
+}
+
+type StreamAttempt<T> = { ok: ProviderTurnResponse<T> } | { protocolFailure: string };
+
+async function attemptStreamedTurn<T>(opts: ProviderTurnRequest<T>): Promise<StreamAttempt<T>> {
+  const { req } = opts;
+  const bodyText = JSON.stringify(opts.buildBody("stream"));
+  const estimatedInputTokens = estimateTokensFromChars(bodyText.length);
+  const idleMs = req.streamIdleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
+  const watchdogRef: { current?: IdleWatchdog } = {};
+  const res = await fetchWithTransientRetry(
+    opts.streamUrl ?? opts.url,
+    () => ({
+      method: "POST",
+      headers: { ...opts.headers, Accept: "text/event-stream" },
+      body: bodyText,
+    }),
+    {
+      provider: opts.provider,
+      timeoutMs: opts.timeoutMs,
+      signal: req.signal,
+      idleTimeoutMs: idleMs,
+      watchdog: watchdogRef,
+    }
+  );
+  const watchdog = watchdogRef.current ?? new IdleWatchdog(idleMs);
+  try {
+    // HTTP errors follow the normal error path (and the normal retry policy above).
+    if (!res.ok) throw await providerHttpError(opts.label, res);
+
+    const contentType = res.headers.get("content-type") ?? "";
+    if (!/text\/event-stream/i.test(contentType)) {
+      const raw = await res.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = undefined;
+      }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        // The server ignored stream: true and sent the whole response: use it
+        // rather than pay for the same turn twice.
+        disableStreamingForProcess(opts.provider, `a streaming request was answered with ${contentType || "no content type"}`);
+        const data = await parseProviderJson<T>(opts.label, new Response(raw, { status: res.status }));
+        return { ok: { data, streamed: false, partial: false, usageEstimated: false } };
+      }
+      return { protocolFailure: `non-SSE content type ${contentType || "(none)"}` };
+    }
+    if (!res.body) return { protocolFailure: "SSE response without a body" };
+
+    const assembler = opts.createAssembler();
+    const readSignal = req.signal ? AbortSignal.any([watchdog.signal, req.signal]) : watchdog.signal;
+    let reportedChars = 0;
+    try {
+      for await (const ev of iterateSseEvents(res.body, readSignal, () => watchdog.bump())) {
+        assembler.onEvent(ev);
+        const chars = assembler.textLength();
+        if (chars !== reportedChars && req.onTextProgress) {
+          reportedChars = chars;
+          try {
+            req.onTextProgress(chars);
+          } catch {
+            // progress display must never break the turn
+          }
+        }
+      }
+    } catch (err) {
+      if (err instanceof StreamProtocolError) return { protocolFailure: err.message };
+      if (watchdog.timedOut) {
+        throw new DOMException(
+          `${opts.label} stream stalled: no data for ${Math.round(idleMs / 1000)} s`,
+          "TimeoutError"
+        );
+      }
+      if (req.signal?.aborted && assembler.textLength() > 0) {
+        // Deadline or cancel mid-answer: keep what was written so far.
+        const { data, usageEstimated } = assembler.build(true, estimatedInputTokens);
+        return { ok: { data, streamed: true, partial: true, usageEstimated } };
+      }
+      throw err;
+    }
+
+    if (!assembler.sawTerminal()) return { protocolFailure: "stream ended without a terminal event" };
+    if (assembler.textLength() === 0 && !assembler.hasUsage()) {
+      return { protocolFailure: "stream ended with no text and no usage" };
+    }
+    const { data, usageEstimated } = assembler.build(false, estimatedInputTokens);
+    return { ok: { data, streamed: true, partial: false, usageEstimated } };
+  } finally {
+    watchdog.stop();
+  }
+}
+
+/**
+ * Sends one provider turn. Turns that want streaming go over SSE (idle timeout
+ * instead of a total timeout); a protocol-shaped stream failure falls back once
+ * to the non-streaming request and switches streaming off for that provider for
+ * the rest of the process. Timeouts, aborts and HTTP errors never fall back.
+ */
+async function requestProviderTurn<T>(opts: ProviderTurnRequest<T>): Promise<ProviderTurnResponse<T>> {
+  if (opts.wantStream && isStreamingEnabled(opts.provider)) {
+    const attempt = await attemptStreamedTurn(opts);
+    if ("ok" in attempt) return attempt.ok;
+    disableStreamingForProcess(opts.provider, attempt.protocolFailure);
+  }
+  const mode: TurnRequestMode = opts.wantStream ? "fallback" : "plain";
+  const res = await fetchWithTransientRetry(
+    opts.url,
+    () => ({
+      method: "POST",
+      headers: opts.headers,
+      body: JSON.stringify(opts.buildBody(mode)),
+    }),
+    {
+      provider: opts.provider,
+      timeoutMs: opts.timeoutMs,
+      signal: opts.req.signal,
+    }
+  );
+  if (!res.ok) throw await providerHttpError(opts.label, res);
+  const data = await parseProviderJson<T>(opts.label, res);
+  return { data, streamed: false, partial: false, usageEstimated: false };
 }
 
 function requireToolOutputDir(req: CompletionRequest): string {
@@ -1026,6 +1765,14 @@ export function prepareAnthropicTurnMessages(
   });
 }
 
+function streamTurnFlags(t: ProviderTurnResponse<unknown>): Partial<TurnMetric> {
+  return {
+    ...(t.streamed ? { streamed: true } : {}),
+    ...(t.partial ? { partial: true } : {}),
+    ...(t.usageEstimated ? { usageEstimated: true } : {}),
+  };
+}
+
 async function runAnthropic(
   req: CompletionRequest,
   apiKey: string,
@@ -1048,6 +1795,7 @@ async function runAnthropic(
   let finalText = "";
   let finalStopReason: string | undefined;
   let finalFinishReason: FinishReason = "stop";
+  let finalPartial = false;
   let hasSuccessfulPython = false;
   let effectiveMaxTurns = maxTurns;
   let recoveryGranted = false;
@@ -1081,43 +1829,31 @@ async function runAnthropic(
       }
     }
 
-    const res = await fetchWithTransientRetry(
-      ENDPOINTS.anthropic.chat,
-      () => ({
-        method: "POST",
-        headers: authHeaders("anthropic", apiKey),
-        body: JSON.stringify(body),
-      }),
-      {
-        provider: "anthropic",
-        timeoutMs: 240_000,
-        signal: req.signal,
-      }
-    );
+    // Stream the long turns (final synthesis, grounded single turn); tool turns and JSON calls stay non-streaming.
+    const streamThisTurn = !req.jsonMode && (!cachedTools || toolsDisabled);
+    const turnResp = await requestProviderTurn<AnthropicResponse>({
+      req,
+      provider: "anthropic",
+      label: "Anthropic",
+      url: ENDPOINTS.anthropic.chat,
+      headers: authHeaders("anthropic", apiKey),
+      buildBody: (mode) =>
+        mode === "stream"
+          ? { ...body, stream: true }
+          : mode === "fallback"
+          ? { ...body, max_tokens: Math.min(turnMaxTokens, NON_STREAMING_MAX_TOKENS_CAP.anthropic ?? turnMaxTokens) }
+          : body,
+      timeoutMs: 240_000,
+      wantStream: streamThisTurn,
+      createAssembler: createAnthropicStreamAssembler,
+    });
+    const data = turnResp.data;
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      const err = new Error(`Anthropic HTTP ${res.status}: ${errText.slice(0, 400)}`) as Error & {
-        status?: number;
-        bodyText?: string;
-      };
-      err.status = res.status;
-      err.bodyText = errText;
-      throw err;
-    }
-
-    const data = await parseProviderJson<{
-      content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
-      usage?: {
-        input_tokens?: number;
-        output_tokens?: number;
-        cache_read_input_tokens?: number;
-        cache_creation_input_tokens?: number;
-      };
-      stop_reason?: string;
-    }>("Anthropic", res);
-
-    const stopReason = typeof data.stop_reason === "string" ? data.stop_reason : undefined;
+    const stopReason = turnResp.partial
+      ? PARTIAL_STOP_REASON
+      : typeof data.stop_reason === "string"
+      ? data.stop_reason
+      : undefined;
     finalStopReason = stopReason;
 
     const uncachedIn = data.usage?.input_tokens ?? 0;
@@ -1138,8 +1874,11 @@ async function runAnthropic(
     const textParts = blocks.filter((b) => b.type === "text" && b.text).map((b) => b.text!);
     const turnText = textParts.join("\n\n");
     const toolUses = blocks.filter((b) => b.type === "tool_use");
-    const finishReason = withToolUse(normalizeAnthropicFinishReason(stopReason), toolUses.length > 0);
+    const finishReason: FinishReason = turnResp.partial
+      ? "length"
+      : withToolUse(normalizeAnthropicFinishReason(stopReason), toolUses.length > 0);
     finalFinishReason = finishReason;
+    finalPartial = turnResp.partial;
 
     if (!toolUses.length || !req.toolsEnabled || turn >= effectiveMaxTurns) {
       finalText = turnText;
@@ -1155,6 +1894,7 @@ async function runAnthropic(
         toolsDisabled,
         ...(stopReason ? { stopReason } : {}),
         finishReason,
+        ...streamTurnFlags(turnResp),
       });
       break;
     }
@@ -1240,6 +1980,7 @@ async function runAnthropic(
     turnMetrics,
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
     finishReason: finalFinishReason,
+    ...(finalPartial ? { partial: true } : {}),
     durationMs: Date.now() - started,
   };
 }
@@ -1266,6 +2007,7 @@ async function runOpenAiResponses(
   let finalText = "";
   let finalStopReason: string | undefined;
   let finalFinishReason: FinishReason = "stop";
+  let finalPartial = false;
   let hasSuccessfulPython = false;
   let effectiveMaxTurns = maxTurns;
   let recoveryGranted = false;
@@ -1307,51 +2049,19 @@ async function runOpenAiResponses(
       }
     }
 
-    const res = await fetchWithTransientRetry(
-      ENDPOINTS.openai.responses!,
-      () => ({
-        method: "POST",
-        headers: authHeaders("openai", apiKey),
-        body: JSON.stringify(body),
-      }),
-      {
-        provider: "openai",
-        timeoutMs: 240_000,
-        signal: req.signal,
-      }
-    );
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      const err = new Error(`openai HTTP ${res.status}: ${errText.slice(0, 400)}`) as Error & {
-        status?: number;
-        bodyText?: string;
-      };
-      err.status = res.status;
-      err.bodyText = errText;
-      throw err;
-    }
-
-    const data = await parseProviderJson<{
-      id?: string;
-      status?: string;
-      error?: { message?: string; code?: string } | string | null;
-      incomplete_details?: { reason?: string } | null;
-      output_text?: string;
-      output?: Array<{
-        type: string;
-        call_id?: string;
-        name?: string;
-        arguments?: string;
-        content?: Array<{ type: string; text?: string }>;
-      }>;
-      usage?: {
-        input_tokens?: number;
-        output_tokens?: number;
-        input_tokens_details?: { cached_tokens?: number };
-        output_tokens_details?: { reasoning_tokens?: number };
-      };
-    }>("openai", res);
+    const streamThisTurn = !req.jsonMode && (!tools || toolsDisabled);
+    const turnResp = await requestProviderTurn<OpenAiResponsesResponse>({
+      req,
+      provider: "openai",
+      label: "openai",
+      url: ENDPOINTS.openai.responses!,
+      headers: authHeaders("openai", apiKey),
+      buildBody: (mode) => (mode === "stream" ? { ...body, stream: true } : body),
+      timeoutMs: 240_000,
+      wantStream: streamThisTurn,
+      createAssembler: createOpenAiResponsesStreamAssembler,
+    });
+    const data = turnResp.data;
 
     if (data.status === "failed" || data.status === "cancelled") {
       const reason =
@@ -1365,12 +2075,13 @@ async function runOpenAiResponses(
       throw new Error(`openai response ${data.status}: ${reason}`);
     }
 
-    const stopReason =
-      data.status === "incomplete" && data.incomplete_details?.reason
-        ? data.incomplete_details.reason
-        : typeof data.status === "string"
-        ? data.status
-        : undefined;
+    const stopReason = turnResp.partial
+      ? PARTIAL_STOP_REASON
+      : data.status === "incomplete" && data.incomplete_details?.reason
+      ? data.incomplete_details.reason
+      : typeof data.status === "string"
+      ? data.status
+      : undefined;
     finalStopReason = stopReason;
 
     const inTok = data.usage?.input_tokens ?? 0;
@@ -1399,11 +2110,14 @@ async function runOpenAiResponses(
     const turnText = textChunks.length ? textChunks.join("\n\n") : data.output_text ?? "";
 
     const fnCalls = outputs.filter((item) => item.type === "function_call");
-    const finishReason = withToolUse(
-      normalizeOpenAiResponsesFinishReason(data.status, data.incomplete_details?.reason),
-      fnCalls.length > 0
-    );
+    const finishReason: FinishReason = turnResp.partial
+      ? "length"
+      : withToolUse(
+          normalizeOpenAiResponsesFinishReason(data.status, data.incomplete_details?.reason),
+          fnCalls.length > 0
+        );
     finalFinishReason = finishReason;
+    finalPartial = turnResp.partial;
     if (!fnCalls.length || !req.toolsEnabled || turn >= effectiveMaxTurns) {
       finalText = turnText;
       turnMetrics.push({
@@ -1418,6 +2132,7 @@ async function runOpenAiResponses(
         toolsDisabled,
         ...(stopReason ? { stopReason } : {}),
         finishReason,
+        ...streamTurnFlags(turnResp),
       });
       break;
     }
@@ -1488,6 +2203,7 @@ async function runOpenAiResponses(
     turnMetrics,
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
     finishReason: finalFinishReason,
+    ...(finalPartial ? { partial: true } : {}),
     durationMs: Date.now() - started,
   };
 }
@@ -1514,6 +2230,7 @@ async function runOpenAiCompatible(
   let finalText = "";
   let finalStopReason: string | undefined;
   let finalFinishReason: FinishReason = "stop";
+  let finalPartial = false;
   let hasSuccessfulPython = false;
   let effectiveMaxTurns = maxTurns;
   let recoveryGranted = false;
@@ -1556,54 +2273,31 @@ async function runOpenAiCompatible(
       }
     }
 
-    const res = await fetchWithTransientRetry(
-      ENDPOINTS[req.provider].chat,
-      () => ({
-        method: "POST",
-        headers: authHeaders(req.provider, apiKey),
-        body: JSON.stringify(body),
-      }),
-      {
-        provider: req.provider,
-        timeoutMs: 280_000,
-        signal: req.signal,
-      }
-    );
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      const err = new Error(`${req.provider} HTTP ${res.status}: ${errText.slice(0, 400)}`) as Error & {
-        status?: number;
-        bodyText?: string;
-      };
-      err.status = res.status;
-      err.bodyText = errText;
-      throw err;
-    }
-
-    const data = await parseProviderJson<{
-      choices?: Array<{
-        finish_reason?: string | null;
-        message?: {
-          content?: string | null;
-          tool_calls?: Array<{
-            id: string;
-            type: string;
-            function: { name: string; arguments: string };
-          }>;
-        };
-      }>;
-      usage?: {
-        prompt_tokens?: number;
-        completion_tokens?: number;
-        prompt_tokens_details?: { cached_tokens?: number };
-        completion_tokens_details?: { reasoning_tokens?: number };
-        cost_in_usd_ticks?: number;
-      };
-    }>(req.provider, res);
+    const streamThisTurn = !req.jsonMode && (!tools || toolsDisabled);
+    const turnResp = await requestProviderTurn<ChatCompletionsResponse>({
+      req,
+      provider: req.provider,
+      label: req.provider,
+      url: ENDPOINTS[req.provider].chat,
+      headers: authHeaders(req.provider, apiKey),
+      buildBody: (mode) =>
+        mode === "stream"
+          ? { ...body, stream: true, stream_options: { include_usage: true } }
+          : mode === "fallback"
+          ? { ...body, max_tokens: Math.min(maxTokens, NON_STREAMING_MAX_TOKENS_CAP.xai ?? maxTokens) }
+          : body,
+      timeoutMs: 280_000,
+      wantStream: streamThisTurn,
+      createAssembler: () => createChatCompletionsStreamAssembler(req.provider),
+    });
+    const data = turnResp.data;
 
     const finishReason = data.choices?.[0]?.finish_reason;
-    const stopReason = typeof finishReason === "string" ? finishReason : undefined;
+    const stopReason = turnResp.partial
+      ? PARTIAL_STOP_REASON
+      : typeof finishReason === "string"
+      ? finishReason
+      : undefined;
     finalStopReason = stopReason;
 
     const inTok = data.usage?.prompt_tokens ?? 0;
@@ -1625,8 +2319,11 @@ async function runOpenAiCompatible(
     const turnText = typeof msg?.content === "string" ? msg.content : "";
 
     const toolCalls = msg?.tool_calls ?? [];
-    const turnFinishReason = withToolUse(normalizeChatCompletionsFinishReason(stopReason), toolCalls.length > 0);
+    const turnFinishReason: FinishReason = turnResp.partial
+      ? "length"
+      : withToolUse(normalizeChatCompletionsFinishReason(stopReason), toolCalls.length > 0);
     finalFinishReason = turnFinishReason;
+    finalPartial = turnResp.partial;
     if (!toolCalls.length || !req.toolsEnabled || turn >= effectiveMaxTurns) {
       finalText = turnText;
       turnMetrics.push({
@@ -1641,6 +2338,7 @@ async function runOpenAiCompatible(
         toolsDisabled,
         ...(stopReason ? { stopReason } : {}),
         finishReason: turnFinishReason,
+        ...streamTurnFlags(turnResp),
       });
       break;
     }
@@ -1714,6 +2412,7 @@ async function runOpenAiCompatible(
     turnMetrics,
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
     finishReason: finalFinishReason,
+    ...(finalPartial ? { partial: true } : {}),
     durationMs: Date.now() - started,
   };
 }
@@ -1728,17 +2427,19 @@ export function filterGeminiToolTurnParts<T extends Record<string, unknown>>(par
   return kept.length ? kept : parts;
 }
 
+interface GeminiPart {
+  text?: string;
+  thought?: boolean;
+  functionCall?: { name: string; args?: Record<string, unknown> };
+  [k: string]: unknown;
+}
+
 interface GeminiResponse {
   candidates?: Array<{
     finishReason?: string;
     content?: {
       role?: string;
-      parts?: Array<{
-        text?: string;
-        thought?: boolean;
-        functionCall?: { name: string; args?: Record<string, unknown> };
-        [k: string]: unknown;
-      }>;
+      parts?: GeminiPart[];
     };
   }>;
   promptFeedback?: { blockReason?: string };
@@ -1800,10 +2501,12 @@ async function runGemini(
   let finalText = "";
   let finalStopReason: string | undefined;
   let finalFinishReason: FinishReason = "stop";
+  let finalPartial = false;
   let hasSuccessfulPython = false;
   let effectiveMaxTurns = maxTurns;
   let recoveryGranted = false;
   const url = `${ENDPOINTS.gemini.chat}/${encodeURIComponent(model)}:generateContent`;
+  const streamUrl = `${ENDPOINTS.gemini.chat}/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
 
   for (let turn = 1; turn <= effectiveMaxTurns; turn++) {
     const turnStarted = Date.now();
@@ -1853,65 +2556,36 @@ async function runGemini(
       }
     }
 
-    const fetchTurn = async (): Promise<GeminiResponse> => {
-      let res = await fetchWithTransientRetry(
-        url,
-        () => ({
-          method: "POST",
-          headers: authHeaders("gemini", apiKey),
-          body: JSON.stringify(buildBody(useThinkingConfig)),
-        }),
-        {
+    const streamThisTurn = !req.jsonMode && (!tools || toolsDisabled);
+    const fetchTurn = async (): Promise<ProviderTurnResponse<GeminiResponse>> => {
+      const attempt = (includeThinking: boolean) =>
+        requestProviderTurn<GeminiResponse>({
+          req,
           provider: "gemini",
+          label: "gemini",
+          url,
+          streamUrl,
+          headers: authHeaders("gemini", apiKey),
+          buildBody: () => buildBody(includeThinking),
           timeoutMs: 240_000,
-          signal: req.signal,
-        }
-      );
-
-      // If a specific Gemini model rejects thinkingLevel, retry seamlessly without thinkingConfig
-      if (!res.ok && useThinkingConfig && res.status === 400) {
-        const errPeek = await res.text().catch(() => "");
-        if (errPeek.toLowerCase().includes("thinking")) {
+          wantStream: streamThisTurn,
+          createAssembler: createGeminiStreamAssembler,
+        });
+      try {
+        return await attempt(useThinkingConfig);
+      } catch (err) {
+        // If a specific Gemini model rejects thinkingLevel, retry seamlessly without thinkingConfig
+        const e = err as { status?: number; bodyText?: string };
+        if (useThinkingConfig && e.status === 400 && (e.bodyText ?? "").toLowerCase().includes("thinking")) {
           useThinkingConfig = false;
-          res = await fetchWithTransientRetry(
-            url,
-            () => ({
-              method: "POST",
-              headers: authHeaders("gemini", apiKey),
-              body: JSON.stringify(buildBody(false)),
-            }),
-            {
-              provider: "gemini",
-              timeoutMs: 240_000,
-              signal: req.signal,
-            }
-          );
-        } else {
-          const err = new Error(`gemini HTTP 400: ${errPeek.slice(0, 400)}`) as Error & {
-            status?: number;
-            bodyText?: string;
-          };
-          err.status = 400;
-          err.bodyText = errPeek;
-          throw err;
+          return await attempt(false);
         }
-      }
-
-      if (!res.ok) {
-        const errText = await res.text().catch(() => "");
-        const err = new Error(`gemini HTTP ${res.status}: ${errText.slice(0, 400)}`) as Error & {
-          status?: number;
-          bodyText?: string;
-        };
-        err.status = res.status;
-        err.bodyText = errText;
         throw err;
       }
-
-      return parseProviderJson<GeminiResponse>("gemini", res);
     };
 
-    let data = await fetchTurn();
+    let turnResp = await fetchTurn();
+    let data = turnResp.data;
     let inTok = 0;
     let cachedTok = 0;
     let thoughtsTok = 0;
@@ -1933,14 +2607,16 @@ async function runGemini(
 
     // Gemini occasionally emits a tool call it cannot encode (MALFORMED_FUNCTION_CALL):
     // the turn carries no usable call or text. Retry that turn once before giving up.
-    if (normalizeGeminiFinishReason(data.candidates?.[0]?.finishReason) === "malformed") {
-      data = await fetchTurn();
+    if (!turnResp.partial && normalizeGeminiFinishReason(data.candidates?.[0]?.finishReason) === "malformed") {
+      turnResp = await fetchTurn();
+      data = turnResp.data;
       accountGeminiUsage(data);
     }
 
     const rawFinish = data.candidates?.[0]?.finishReason;
-    const stopReason =
-      typeof rawFinish === "string"
+    const stopReason = turnResp.partial
+      ? PARTIAL_STOP_REASON
+      : typeof rawFinish === "string"
         ? rawFinish
         : typeof data.promptFeedback?.blockReason === "string"
         ? data.promptFeedback.blockReason
@@ -1954,11 +2630,11 @@ async function runGemini(
     const turnText = textChunks.join("\n\n");
 
     const fnCalls = parts.filter((p) => p.functionCall && typeof p.functionCall.name === "string");
-    const turnFinishReason = withToolUse(
-      normalizeGeminiFinishReason(rawFinish, data.promptFeedback?.blockReason),
-      fnCalls.length > 0
-    );
+    const turnFinishReason: FinishReason = turnResp.partial
+      ? "length"
+      : withToolUse(normalizeGeminiFinishReason(rawFinish, data.promptFeedback?.blockReason), fnCalls.length > 0);
     finalFinishReason = turnFinishReason;
+    finalPartial = turnResp.partial;
     if (!fnCalls.length || !req.toolsEnabled || turn >= effectiveMaxTurns) {
       finalText = turnText;
       turnMetrics.push({
@@ -1973,6 +2649,7 @@ async function runGemini(
         toolsDisabled,
         ...(stopReason ? { stopReason } : {}),
         finishReason: turnFinishReason,
+        ...streamTurnFlags(turnResp),
       });
       break;
     }
@@ -2051,6 +2728,7 @@ async function runGemini(
     turnMetrics,
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
     finishReason: finalFinishReason,
+    ...(finalPartial ? { partial: true } : {}),
     durationMs: Date.now() - started,
   };
 }

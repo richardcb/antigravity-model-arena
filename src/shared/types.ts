@@ -93,6 +93,12 @@ export interface TurnMetric {
   stopReason?: string;
   /** Normalised finish reason for this turn. */
   finishReason?: FinishReason;
+  /** True when this turn's answer arrived over a streaming (SSE) response. */
+  streamed?: boolean;
+  /** True when a deadline or cancel cut this streamed turn short (text kept). */
+  partial?: boolean;
+  /** True when some token counts for this turn were estimated from text length. */
+  usageEstimated?: boolean;
 }
 
 export interface CandidateResult {
