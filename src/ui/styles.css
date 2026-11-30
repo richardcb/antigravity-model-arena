@@ -158,16 +158,25 @@ button:disabled {
   cursor: not-allowed;
 }
 
+/* Darker fill than --accent so white text clears WCAG AA (5.2:1; #74a8f0 was 2.4:1). */
 button.primary {
-  background: var(--accent);
+  background: var(--primary-fill, #2563eb);
   color: #ffffff;
   border-color: transparent;
   font-weight: 600;
 }
 
 button.primary:hover:not(:disabled) {
-  filter: brightness(1.07);
-  background: var(--accent);
+  background: var(--primary-fill-hover, #1d4ed8);
+}
+
+/* Visible keyboard focus everywhere (mouse clicks do not trigger :focus-visible). */
+button:focus-visible,
+summary:focus-visible,
+a:focus-visible,
+[role="tab"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 button.selected,
@@ -919,6 +928,54 @@ button.sm {
   font-weight: 700;
 }
 
+.rubric-cell {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rubric-cell .rubric-track {
+  flex: 1;
+}
+
+.rubric-num {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--fg-2);
+  min-width: 7px;
+  text-align: right;
+}
+
+.judge-notes {
+  margin-top: 4px;
+  font-size: 11.5px;
+}
+
+.judge-notes summary {
+  cursor: pointer;
+  color: var(--fg-2);
+}
+
+.judge-notes-seat {
+  margin-top: 6px;
+}
+
+.judge-notes-seat ul {
+  margin: 2px 0 4px;
+  padding-left: 16px;
+  color: var(--fg-2);
+}
+
+.judge-notes-k {
+  margin-top: 3px;
+}
+
+.blind-note {
+  color: var(--fg-2);
+  line-height: 1.45;
+}
+
 .rubric-track {
   height: 7px;
   width: 100%;
@@ -1532,6 +1589,12 @@ button.sm {
 
 .switch input:checked + .switch-slider::before {
   transform: translateX(14px);
+}
+
+/* The real checkbox is visually hidden, so draw its keyboard focus on the slider. */
+.switch input:focus-visible + .switch-slider {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* ── Sticky Action Bar & Footer ───────────────────────────────────── */

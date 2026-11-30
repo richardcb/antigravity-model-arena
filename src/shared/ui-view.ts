@@ -849,7 +849,7 @@ function renderTopbar(state: ViewState): string {
         <div class="topbar-actions">
           ${
             run && !inSettings
-              ? `<button id="btn-reveal" class="sm ${run.revealed ? "selected" : ""}" title="Toggle blinded seats vs true model brands">${
+              ? `<button id="btn-reveal" class="sm ${run.revealed ? "selected" : ""}" title="Blind mode hides which lab wrote each seat. Reveal shows the lab and model; scores and the run are unchanged.">${
                   run.revealed ? "Hide Models" : "Reveal Models"
                 }</button>`
               : ""
@@ -923,7 +923,7 @@ function renderTabs(state: ViewState): string {
             (t) =>
               `<button class="tab ${state.tab === t.id ? "selected" : ""}" role="tab" aria-selected="${
                 state.tab === t.id
-              }" data-tab="${t.id}">${esc(t.label)}${
+              }" id="tab-${t.id}" aria-controls="arena-tabpanel" tabindex="${state.tab === t.id ? "0" : "-1"}" data-tab="${t.id}">${esc(t.label)}${
                 t.count !== undefined ? `<span class="tab-count">${t.count}</span>` : ""
               }</button>`
           )
@@ -1134,6 +1134,34 @@ function trimmedNoteHtml(state: ViewState, c: CandidateResult): string {
   return `<div class="tiny trimmed-note" role="status">${msg}</div>`;
 }
 
+function blindNoteHtml(run: ArenaRun): string {
+  return run.revealed
+    ? `<div class="tiny blind-note">Models revealed. Hide Models returns to blind seat labels; scores are unchanged.</div>`
+    : `<div class="tiny blind-note">Blind mode: seats are shuffled and labelled A–D so you judge the answers, not the brands. Reveal Models shows which lab and model wrote each seat; it changes nothing else.</div>`;
+}
+
+/** The judge's per-seat strengths and weaknesses (model-written; escaped). */
+function judgeNotesHtml(scores: JudgeVerdict["candidateScores"]): string {
+  const withNotes = scores.filter((s) => s.strengths.length || s.weaknesses.length);
+  if (!withNotes.length) return "";
+  const list = (items: string[]) => `<ul>${items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
+  return `
+    <details class="judge-notes">
+      <summary>Strengths and weaknesses by seat</summary>
+      ${withNotes
+        .map(
+          (s) => `
+        <div class="judge-notes-seat">
+          <strong>${esc(shortSeatName(s.label))}</strong>
+          ${s.strengths.length ? `<div class="tiny judge-notes-k">Strengths</div>${list(s.strengths)}` : ""}
+          ${s.weaknesses.length ? `<div class="tiny judge-notes-k">Weaknesses</div>${list(s.weaknesses)}` : ""}
+        </div>`
+        )
+        .join("")}
+    </details>
+  `;
+}
+
 /** One-line explanation for runs that ended without a normal result. */
 export function renderRunEndBanner(run: ArenaRun): string {
   const failure = isTerminalFailure(run);
@@ -1297,7 +1325,7 @@ function renderOverview(state: ViewState, nowMs: number): string {
           .map((r) => {
             const val = num(cs.scores[r.id]);
             const pct = Math.max(0, Math.min(100, Math.round((val / 5) * 100)));
-            return `<div class="rubric-track" title="${esc(r.name)}: ${val}/5"><div class="rubric-fill" style="width:${pct}%"></div></div>`;
+            return `<div class="rubric-cell" aria-label="${esc(r.name)}: ${val} out of 5"><div class="rubric-track" title="${esc(r.name)}: ${val}/5"><div class="rubric-fill" style="width:${pct}%"></div></div><span class="rubric-num" aria-hidden="true">${esc(val)}</span></div>`;
           })
           .join("");
         return `
@@ -1345,6 +1373,7 @@ function renderOverview(state: ViewState, nowMs: number): string {
           <span class="total-head">Total</span>
         </div>
         ${rowsHtml}
+        ${judgeNotesHtml(sortedScores)}
         ${graftsHtml ? `<div style="display:flex;flex-direction:column;gap:6px;margin-top:2px">${graftsHtml}</div>` : ""}
       </div>
     `;
@@ -1360,7 +1389,7 @@ function renderOverview(state: ViewState, nowMs: number): string {
     `;
   }
 
-  return `${endBanner}${summaryStrip}<div class="seat-grid">${seatsHtml}</div>${judgeHtml}${promptDisclosure}`;
+  return `${endBanner}${summaryStrip}${blindNoteHtml(run)}<div class="seat-grid">${seatsHtml}</div>${judgeHtml}${promptDisclosure}`;
 }
 
 function renderClaimMap(state: ViewState, deps: ViewDeps): string {
@@ -2014,9 +2043,9 @@ function renderShell(state: ViewState, nowMs: number, deps: ViewDeps): string {
       ${renderTopbar(state)}
       ${renderStepper(state)}
       ${renderTabs(state)}
-      <div class="content">
-        ${state.busy ? `<div class="toast"><span class="pill-dot pulse"></span>${esc(state.busy)}</div>` : ""}
-        ${state.toast ? `<div class="toast">${esc(state.toast)}</div>` : ""}
+      <div class="content" role="tabpanel" id="arena-tabpanel" aria-labelledby="tab-${state.tab}">
+        ${state.busy ? `<div class="toast" role="status" aria-live="polite"><span class="pill-dot pulse"></span>${esc(state.busy)}</div>` : ""}
+        ${state.toast ? `<div class="toast" role="status" aria-live="polite">${esc(state.toast)}</div>` : ""}
         ${body}
       </div>
       ${renderActionBar(state, nowMs)}

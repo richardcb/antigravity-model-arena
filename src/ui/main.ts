@@ -434,6 +434,23 @@ function bindEvents() {
     });
   });
 
+  // WAI-ARIA tabs pattern: Left/Right/Home/End move between tabs and activate them.
+  const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+  tabs.forEach((btn, idx) => {
+    btn.addEventListener("keydown", (e) => {
+      let next = -1;
+      if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = tabs.length - 1;
+      if (next < 0) return;
+      e.preventDefault();
+      state.tab = tabs[next].dataset.tab as UiState["tab"];
+      render(true);
+      document.getElementById(`tab-${state.tab}`)?.focus();
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-claim-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.claimFilter = (btn.dataset.claimFilter as UiState["claimFilter"]) ?? "All";
