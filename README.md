@@ -93,7 +93,9 @@ These live in `config.json` in the plugin data directory and have no control in 
 | `"stragglerGraceSeconds": 30` | Once every other API seat has finished, the last seat gets this many seconds and is then stopped, so a run is not held to its slowest model. In the benchmark logs the slowest seat finished about 90 seconds after the others on average. The trade-off is losing that seat's answer. Needs three or more API seats. |
 | `"allowUnsandboxedPython": true` | Lets the Python analysis tool run where no OS sandbox exists. See [Sandbox](#sandbox) before enabling it. |
 
-Each seat also has a fixed deadline (6 minutes in grounded mode, 10 in tools mode), and you can stop a run at any time by asking the agent to cancel it.
+Each seat also has a fixed deadline (6 minutes in grounded mode, 10 in tools mode), and you can stop a run at any time with **Stop run** in the side pane or by asking the agent to cancel it.
+
+Long answers are streamed from the vendors so a slow model is not cut off by a request timeout. If a vendor's stream misbehaves, the plugin falls back to a normal request on its own; to turn streaming off entirely, start Antigravity with the environment variable `ARENA_DISABLE_STREAMING=1`.
 
 ## Troubleshooting
 
