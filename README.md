@@ -1,26 +1,91 @@
-# Model Arena — Native Antigravity Multi-Model Plugin
+# Model Arena
 
-Race **4 frontier model labs** natively inside Google Antigravity — **Claude** (Anthropic), **GPT** (OpenAI), **Grok** (xAI), and **Gemini** (native Antigravity subagent) — across both **technical work** and **knowledge work** (local folders of PDFs, Word docs, Excel spreadsheets, CSVs, JSON datasets, notes, or code — no git required).
+Model Arena is a plugin for Google Antigravity that gives the same task to four frontier model labs at once (Anthropic, OpenAI, xAI and Google), then helps you compare what came back. The answers are blinded, so you see "Candidate A" to "Candidate D" rather than vendor names. The labs then critique each other's work, and a judge from a different vendor scores every answer against a hidden rubric.
 
-Combines the best of:
-- **`pstack` `/arena`**: hidden 3–6 criterion rubric, blinded seats (`Candidate A–D`), cross-vendor judge, pick-base + hand-graft + verify.
-- **`mumo`**: blinded cross-model typed peer reactions (`KEEP` / `EXPLORE` / `CHALLENGE` / `CORE` / `SHIFT`) grouped into **Contested → Open → Pivotal → Kept**, plus multi-round steering.
-- **Antigravity MCP App**: interactive side-pane & sidebar UI themed natively to Antigravity, with blind-mode reveal toggle, click-to-open artifacts, and app-only API key storage (the LLM never sees your keys).
+It works on code and on knowledge work: a folder of PDFs, Word documents, spreadsheets, CSV or JSON files, or notes. You do not need a git repository.
 
-## Quick Start
+## Prerequisites
 
-1. Open the **Model Arena** side pane from Antigravity's `+` menu (or left sidebar), or run `/arena-setup` in chat.
-2. Open the **Keys & Models** tab, paste your **Anthropic**, **OpenAI**, and **xAI** API keys, click **Detect Live Models**, pick your preferred models, and click **Save Keys & Settings**.
-   - Keys are saved to `${PLUGIN_DATA}/.env` (`chmod 0600`) via an app-only tool (`visibility: ["app"]`) that the model cannot call or read.
-3. In any workspace or folder, say:
-   - *"Arena this design"* (Grounded Mode — packs selected files into context)
-   - *"Run a Model Arena in tools mode on the datasets and docs in this folder"* (Read-Only Folder/Dataset Tool Loop with sandboxed Python analysis)
-   - *"Interrogate this analysis / branch"* (`/interrogate` — 4-lab adversarial review where only proven/evidence-backed findings survive)
+- Google Antigravity
+- Node.js 22 or newer
+- Python 3, used for the sandboxed analysis runner and for reading documents
+- Optional Python packages for document extraction: `pypdf` (PDF), `python-docx` (Word), `openpyxl` (Excel)
+- API keys for Anthropic, OpenAI and xAI, and optionally Google Gemini
+
+Without a Gemini API key, the fourth seat runs as Antigravity's own native Gemini subagent. With a Gemini key configured and enabled, Gemini runs through the API like the other three.
+
+## Install
+
+```bash
+git clone <this repository>
+cd <repository directory>
+npm install
+npm run install-plugin
+```
+
+Then restart Antigravity.
+
+`npm run install-plugin` builds the project and copies it to `~/.gemini/config/plugins/arena`, with its own production dependencies, so the clone can be moved or deleted afterwards. To install somewhere else, set `ARENA_PLUGIN_DIR` or pass `--target <dir>` to `node scripts/install-plugin.mjs`. The installer checks your Node version and warns about any missing optional Python packages, printing the `pip` command to fix it.
+
+To remove the plugin:
+
+```bash
+npm run uninstall-plugin
+```
+
+This deletes the plugin directory only. Your API keys, settings and past runs live in the data directory (`~/.gemini/config/plugin-data/arena` by default) and are left in place; delete that directory yourself if you want them gone.
+
+## Setup
+
+1. In Antigravity, open the Model Arena side pane (or run `/arena-setup` in chat).
+2. Open the **Keys & Models** tab and paste your API keys.
+3. Click **Detect Live Models** to list the models your accounts can use, choose the ones you want, and click **Save Keys & Settings**.
+
+xAI is switched off by default; turn it on with its toggle in the same tab. Keys are saved locally by the side pane itself, so the chat model never sees them. You can also provide them as environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`.
+
+## Workflows
+
+| Command | What it does | Example prompt |
+|---|---|---|
+| `/arena` | Races the seats on your task, runs blinded peer reactions, has a cross-vendor judge score the results, then you pick a base answer and graft in the best ideas from the others. | "Arena this design doc: which approach to the migration is safest?" |
+| `/interrogate` | Adversarial review. Each lab independently tries to break a change, dataset or plan; only findings backed by evidence or a reproduction survive. | "Interrogate this analysis of the Q4 numbers." |
+| `/arena-setup` | Opens the side pane and walks you through keys and models. | "Open Model Arena settings." |
+
+Each run uses one of two modes:
+
+| Mode | Use it for | How candidates see your files |
+|---|---|---|
+| `grounded` | Specs, memos, RFCs, small fixed sets of files | Selected files are extracted to text and placed in the prompt; one turn each. |
+| `tools` | Large folders, codebases, spreadsheets and datasets | Candidates explore the folder with read-only tools and can run Python for analysis, for several turns. |
+
+The side pane shows each seat's progress live, the claim map of agreements and disagreements, each candidate's deliverable, and a toggle to reveal which vendor wrote which answer.
+
+## Cost and time
+
+With the default models, a four-seat run in this repository's benchmark logs (`tuning-log.tsv`, `generalization-log.tsv`) cost roughly $0.60 to $1.15 and took about 2.5 to 4.5 minutes, including peer reactions and judging. Your numbers depend on the size of your files and the models you choose. The cost shown in the app is an estimate computed locally from a price table dated 2026-11-30 (`PRICES_AS_OF` in `src/server/config.ts`); vendor prices change, and models missing from the table are priced with a generic default. Check your vendor dashboards for actual charges.
+
+## Privacy and data handling
+
+The task text and the contents of any files you point Model Arena at are sent to each configured vendor's API (Anthropic, OpenAI, xAI, and Google if you use a Gemini key). Nothing is sent anywhere else. Runs, settings and keys are stored on your machine in the plugin data directory. Do not point it at material you are not allowed to share with those vendors.
+
+## Sandbox
+
+Candidates cannot modify your files: they get read-only access to the folder you choose and can write only to their own output directory. Python analysis runs inside an operating-system sandbox on macOS and on Linux (Linux uses `bwrap`, so install bubblewrap; without it Python falls back to in-process restrictions only). Windows has no OS sandbox layer, so treat Python isolation there as weaker.
+
+## Troubleshooting
+
+- **A seat says the key is missing.** Open the **Keys & Models** tab (or run `/arena-setup`) and add the key, or export the matching environment variable. Also check that the provider is enabled there.
+- **A seat failed or timed out.** The other seats still complete and the run continues. Re-run, or choose a faster model or lower effort for that provider in **Keys & Models**.
+- **Document extraction says a Python package is missing.** Install it: `python3 -m pip install pypdf python-docx openpyxl`.
+- **Where is my run data?** In `~/.gemini/config/plugin-data/arena/runs/` by default, one directory per run. Override the location with `ARENA_DATA_DIR`, `PLUGIN_DATA` or the `--data_dir` server argument.
 
 ## Development
 
 ```bash
-npm run build           # Compile server (tsc) + single-file MCP App UI (vite)
-npm test                # Run unit & sandbox tests
-npm run install-plugin  # Rebuild and sync into ~/.gemini/config/plugins/arena
+npm install
+npm run build           # compile the server (tsc) and the single-file side pane UI (vite)
+npm test                # run the tests against the compiled output in dist/
+npm run typecheck:ui    # type-check src/ui
 ```
+
+Run `npm run build` before `npm test`, since the tests execute the compiled files. `AGENTS.md` describes the architecture and the design decisions to preserve. `fixtures/` holds offline benchmark workspaces; `fixtures/BENCHMARK_SPEC.md` contains the answer keys, so never show it to a model you are evaluating.
