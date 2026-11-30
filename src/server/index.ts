@@ -157,7 +157,8 @@ function summarizeRunForModel(run: ArenaRun): string {
       for (const bucket of ["Contested", "Open", "Pivotal", "Kept"] as const) {
         const items = latest.claimMap.filter((cm) => cm.bucket === bucket);
         lines.push(`#### ${bucket} (${items.length})`);
-        for (const cm of items.slice(0, 6)) {
+        // Every claim is listed: the side pane refers to claims by these ids.
+        for (const cm of items) {
           lines.push(
             `- [${cm.id}] ${cm.originatorLabel}: "${cm.quote}"${
               cm.quoteVerbatim === false ? " (not found word-for-word in that answer; check before relying on it)" : ""
@@ -870,10 +871,11 @@ export function createArenaServer(cliDataDir?: string): McpServer {
     {
       title: "Append Steered Round",
       description:
-        "Start a follow-up round on an existing Arena run, forwarding moderator-selected KEEP/EXPLORE/CHALLENGE/CORE/SHIFT snippets and a steering prompt to all seats.",
+        "Start a follow-up round on an existing Arena run, forwarding a steering prompt and moderator-selected claims to all seats. Prefer claim_ids (ids such as claim_3 from arena_get_run): the server copies each claim's quote, seat and reaction type itself. Use snippets only for points that are not in the claim map.",
       inputSchema: {
         run_id: z.string().min(1),
         prompt: z.string().min(3),
+        claim_ids: z.array(z.string().min(1)).optional().describe("Claim-map ids from the latest round to forward, e.g. [\"claim_3\"]."),
         snippets: z
           .array(
             z.object({
@@ -886,18 +888,22 @@ export function createArenaServer(cliDataDir?: string): McpServer {
           .default([]),
       },
     },
-    async ({ run_id, prompt, snippets }) => {
-      const { run, roundIndex, nativeGeminiSeat } = appendArenaRound({
+    async ({ run_id, prompt, snippets, claim_ids }) => {
+      const { run, roundIndex, nativeGeminiSeat, unknownClaimIds } = appendArenaRound({
         store,
         runId: run_id,
         prompt,
         snippets,
+        claimIds: claim_ids,
       });
       const note = nativeGeminiSeat
         ? `Round ${roundIndex + 1} queued. Native Gemini output dir: \`${nativeGeminiSeat.outputDir}\`. Call \`arena_run_candidates\` + native Gemini subagent in parallel.`
-        : `Round ${roundIndex + 1} queued. Call \`arena_run_candidates(run_id="${run.id}", round_index=${roundIndex})\`.`;
+        : `Round ${roundIndex + 1} queued. Call \`arena_run_pipeline(run_id="${run.id}", round_index=${roundIndex})\`.`;
+      const unknownNote = unknownClaimIds.length
+        ? `\nIgnored unknown claim ids: ${unknownClaimIds.join(", ")} (see arena_get_run for the valid ids).`
+        : "";
       return {
-        content: [{ type: "text", text: note }],
+        content: [{ type: "text", text: note + unknownNote }],
         structuredContent: buildUiPayload(dataDir, store, run),
       };
     }

@@ -556,3 +556,28 @@ test("stragglerGraceSeconds stops the last seat once the others are done, and is
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("appendArenaRound resolves claim ids to snippets server-side and reports unknown ids", async () => {
+  const dataDir = mkTmp("trust-claim-ids-");
+  const store = new RunStore(dataDir);
+  try {
+    const run = await makeTwoSeatRun(dataDir, store);
+    completeSeats(store, run);
+    const [a, b] = run.rounds[0].candidates.map((c) => c.label);
+    run.rounds[0].claimMap = [
+      { id: "claim_1", bucket: "Contested", strongestReaction: "CHALLENGE", originatorLabel: b, quote: "Answer from", reactions: [{ fromLabel: a, type: "CHALLENGE", comment: "thin" }] },
+    ];
+    store.saveRun(run);
+    const { run: next, unknownClaimIds } = appendArenaRound({
+      store,
+      runId: run.id,
+      prompt: "Go deeper on cost.",
+      snippets: [],
+      claimIds: ["claim_1", "claim_1", "claim_99"],
+    });
+    assert.deepEqual(unknownClaimIds, ["claim_99"]);
+    assert.deepEqual(next.rounds[1].steeringSnippets, [{ type: "CHALLENGE", targetLabel: b, quote: "Answer from" }]);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

@@ -1553,11 +1553,25 @@ export function appendArenaRound(opts: {
   runId: string;
   prompt: string;
   snippets: SteeringSnippet[];
-}): { run: ArenaRun; roundIndex: number; nativeGeminiSeat: CandidateResult | null } {
+  /** Claim-map ids from the latest round; resolved to snippets here so quotes never pass through the conversation. */
+  claimIds?: string[];
+}): { run: ArenaRun; roundIndex: number; nativeGeminiSeat: CandidateResult | null; unknownClaimIds: string[] } {
   const run = opts.store.loadRun(opts.runId);
   if (!run) throw new Error(`Run not found: ${opts.runId}`);
   const prev = run.rounds[run.rounds.length - 1];
   if (!prev) throw new Error("Run has no initial round.");
+
+  const unknownClaimIds: string[] = [];
+  const claimSnippets: SteeringSnippet[] = [];
+  for (const id of new Set(opts.claimIds ?? [])) {
+    const claim = prev.claimMap.find((cm) => cm.id === id);
+    if (!claim) {
+      unknownClaimIds.push(id);
+      continue;
+    }
+    claimSnippets.push({ type: claim.strongestReaction, targetLabel: claim.originatorLabel, quote: claim.quote });
+  }
+  const snippets = [...claimSnippets, ...opts.snippets];
 
   const nextIndex = run.rounds.length;
   const candidates: CandidateResult[] = prev.candidates.map((c) => {
@@ -1582,7 +1596,7 @@ export function appendArenaRound(opts: {
   run.rounds.push({
     roundIndex: nextIndex,
     prompt: opts.prompt,
-    steeringSnippets: opts.snippets,
+    steeringSnippets: snippets,
     createdAt: new Date().toISOString(),
     candidates,
     reactions: [],
@@ -1594,7 +1608,7 @@ export function appendArenaRound(opts: {
   opts.store.saveRun(run);
 
   const nativeGeminiSeat = candidates.find((c) => c.provider === "gemini-native") ?? null;
-  return { run, roundIndex: nextIndex, nativeGeminiSeat };
+  return { run, roundIndex: nextIndex, nativeGeminiSeat, unknownClaimIds };
 }
 
 /**
