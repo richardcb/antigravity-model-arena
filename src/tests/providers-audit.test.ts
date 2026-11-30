@@ -21,6 +21,7 @@ import {
   parseRetryAfterMs,
   transientBackoffDelayMs,
   modelFamilyKey,
+  openAiPromptCacheKey,
   parseToolCallArguments,
   pickBestFallbackModel,
   runProviderCompletion,
@@ -857,6 +858,65 @@ test("xAI chat completions: xAI-only request shape; reasoning tokens added once"
     });
     assert.equal(bodies[1].reasoning_effort, undefined);
     assert.equal(bodies[1].temperature, 0.3);
+  } finally {
+    globalThis.fetch = origFetch;
+    env.cleanup();
+  }
+});
+
+test("OpenAI prompt_cache_key: a stable hashed per-seat key on every turn, OpenAI only", async () => {
+  const key = "run-abc123:Candidate B";
+  assert.equal(openAiPromptCacheKey(key), openAiPromptCacheKey(key));
+  assert.notEqual(openAiPromptCacheKey(key), openAiPromptCacheKey("run-abc123:Candidate C"));
+  assert.match(openAiPromptCacheKey(key), /^arena-[0-9a-f]{32}$/);
+
+  const env = withEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    for (const provider of Object.keys(MODELS) as ApiProviderId[]) {
+      const bodies: Array<Record<string, unknown>> = [];
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return json(bodies.length === 1 ? toolCallTurn(provider) : textTurn(provider, "Final."));
+      }) as typeof fetch;
+      await runProviderCompletion({
+        dataDir: env.dataDir,
+        provider,
+        model: MODELS[provider],
+        effort: "low",
+        systemPrompt: "sys",
+        userPrompt: "read note.txt",
+        toolsEnabled: true,
+        workspacePath: env.ws,
+        outputDir: env.out,
+        maxToolTurns: 2,
+        promptCacheKey: key,
+      });
+      for (const body of bodies) {
+        if (provider === "openai") {
+          assert.equal(body.prompt_cache_key, openAiPromptCacheKey(key));
+          assert.ok(!JSON.stringify(body).includes("run-abc123"), "raw run id never sent");
+        } else {
+          assert.equal(body.prompt_cache_key, undefined, `${provider} must not get prompt_cache_key`);
+        }
+      }
+    }
+
+    // Absent when the caller passes no key.
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return json(textTurn("openai", "ok"));
+    }) as typeof fetch;
+    await runProviderCompletion({
+      dataDir: env.dataDir,
+      provider: "openai",
+      model: MODELS.openai,
+      effort: "low",
+      systemPrompt: "sys",
+      userPrompt: "hi",
+    });
+    assert.equal(bodies[0].prompt_cache_key, undefined);
   } finally {
     globalThis.fetch = origFetch;
     env.cleanup();

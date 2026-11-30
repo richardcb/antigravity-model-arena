@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   addUsage,
   effectiveInputTokens,
@@ -47,6 +48,12 @@ export interface CompletionRequest {
   onTextProgress?: (charsSoFar: number) => void;
   /** Idle timeout for streamed turns (default STREAM_IDLE_TIMEOUT_MS, 90 s). */
   streamIdleTimeoutMs?: number;
+  /**
+   * Stable value per run and seat (e.g. `${runId}:${label}`). Sent to OpenAI as
+   * a hashed `prompt_cache_key` so a seat's turns route to the same prompt cache.
+   * Not sent to other providers.
+   */
+  promptCacheKey?: string;
   onTurnProgress?: (info: {
     modelUsed: string;
     usage: TokenUsage;
@@ -1818,6 +1825,15 @@ export function anthropicAcceptsTemperature(model: string): boolean {
   return /^claude-(2|3|instant)/.test(m);
 }
 
+/**
+ * OpenAI `prompt_cache_key`: a short, stable hash of the caller's key, so run
+ * ids or titles are never sent to the vendor and the value stays well under
+ * any length limit.
+ */
+export function openAiPromptCacheKey(key: string): string {
+  return `arena-${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
+}
+
 function streamTurnFlags(t: ProviderTurnResponse<unknown>): Partial<TurnMetric> {
   return {
     ...(t.streamed ? { streamed: true } : {}),
@@ -2084,6 +2100,9 @@ async function runOpenAiResponses(
     };
     if (previousResponseId) {
       body.previous_response_id = previousResponseId;
+    }
+    if (req.promptCacheKey) {
+      body.prompt_cache_key = openAiPromptCacheKey(req.promptCacheKey);
     }
     if (effort !== "none") {
       body.reasoning = { effort };
