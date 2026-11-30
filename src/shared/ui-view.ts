@@ -303,6 +303,8 @@ const RUN_STATUSES = [
   "running_judge",
   "ready",
   "error",
+  // Newer servers: the server restarted mid-run. Not in shared/types.ts yet, so compared as a string.
+  "interrupted",
 ] as const;
 const PROVIDER_IDS = ["anthropic", "openai", "xai", "gemini", "gemini-native"] as const;
 const BUCKETS = ["Contested", "Open", "Pivotal", "Kept"] as const;
@@ -314,7 +316,7 @@ function normUsage(v: unknown) {
 
 function normCandidate(v: unknown, idx: number): CandidateResult {
   const c = obj(v);
-  return {
+  const out: CandidateResult & { truncated?: boolean } = {
     label: toText(c.label) || `Candidate ${String.fromCharCode(65 + (idx % 26))}`,
     order: num(c.order, idx),
     provider: oneOf(c.provider, PROVIDER_IDS, "gemini-native"),
@@ -361,6 +363,22 @@ function normCandidate(v: unknown, idx: number): CandidateResult {
     finishOrder: optNum(c.finishOrder),
     error: optStr(c.error) || undefined,
   };
+  // Newer servers flag answers cut off at the output-token limit (optional field).
+  if (c.truncated === true) out.truncated = true;
+  return out;
+}
+
+const TRUNCATION_STOP = /^(max_tokens|max_output_tokens|length|MAX_TOKENS|model_length)$/i;
+
+/** True if the seat's answer was cut off at the output-token limit (server flag or stopReason). */
+export function isTruncated(c: CandidateResult): boolean {
+  return (c as { truncated?: unknown }).truncated === true || TRUNCATION_STOP.test(c.stopReason ?? "");
+}
+
+/** Run states after which nothing more will happen without user action. */
+export function isTerminalFailure(run: ArenaRun | null): "error" | "interrupted" | null {
+  const s = String(run?.status ?? "");
+  return s === "error" || s === "interrupted" ? s : null;
 }
 
 function normVerdict(v: unknown): JudgeVerdict | null {
@@ -471,7 +489,7 @@ export function normalizeRun(v: unknown): ArenaRun | null {
     runReactions: Boolean(r.runReactions),
     judgeProvider: oneOf(r.judgeProvider, ["anthropic", "openai", "xai", "gemini"] as const, "anthropic"),
     revealed: Boolean(r.revealed),
-    status: oneOf(r.status, RUN_STATUSES, "ready"),
+    status: oneOf(r.status, RUN_STATUSES, "ready") as ArenaRun["status"],
     rounds: arr(r.rounds).map(normRound),
     totalEstimatedCostUsd: num(r.totalEstimatedCostUsd),
   };
@@ -486,7 +504,7 @@ export function normalizeRunSummaries(v: unknown): RunSummary[] {
       createdAt: toText(o.createdAt),
       updatedAt: toText(o.updatedAt),
       mode: o.mode === "tools" ? "tools" : "grounded",
-      status: oneOf(o.status, RUN_STATUSES, "ready"),
+      status: oneOf(o.status, RUN_STATUSES, "ready") as RunSummary["status"],
       roundCount: num(o.roundCount),
       candidateCount: num(o.candidateCount),
       completedCandidates: num(o.completedCandidates),
@@ -552,7 +570,7 @@ export function latestRound(run: ArenaRun | null): ArenaRound | null {
 }
 
 export function isRunActive(run: ArenaRun | null): boolean {
-  if (!run) return false;
+  if (!run || isTerminalFailure(run)) return false;
   if (
     run.status === "running_candidates" ||
     run.status === "running_reactions" ||
@@ -566,7 +584,7 @@ export function isRunActive(run: ArenaRun | null): boolean {
 }
 
 export function isRacingCandidates(run: ArenaRun | null, round: ArenaRound | null): boolean {
-  if (!run || !round) return false;
+  if (!run || !round || isTerminalFailure(run)) return false;
   if (run.status === "running_candidates" || run.status === "awaiting_native_gemini") return true;
   return round.candidates.some((c) => c.status === "running");
 }
@@ -847,7 +865,12 @@ function renderTopbar(state: ViewState): string {
   if (run && round && !inSettings) {
     const doneCount = round.candidates.filter((c) => c.status === "completed").length;
     const total = round.candidates.length;
-    if (active) {
+    const failure = isTerminalFailure(run);
+    if (failure === "error") {
+      statusPill = `<span class="pill mono danger">Run failed</span>`;
+    } else if (failure === "interrupted") {
+      statusPill = `<span class="pill mono warn">Interrupted</span>`;
+    } else if (active) {
       statusPill = `<span class="pill mono info"><span class="pill-dot pulse"></span>Racing ${doneCount}/${total}</span>`;
     } else if (doneCount === total && total > 0) {
       statusPill = `<span class="pill mono ok">${doneCount}/${total} locked</span>`;
@@ -1034,6 +1057,24 @@ function renderRaceLanes(state: ViewState, run: ArenaRun, round: ArenaRound, now
   `;
 }
 
+/** One-line explanation for runs that ended without a normal result. */
+export function renderRunEndBanner(run: ArenaRun): string {
+  const failure = isTerminalFailure(run);
+  if (failure === "error") {
+    return `<div class="card end-banner danger" role="status"><strong>Run failed.</strong> Fewer than two seats produced a usable answer, so there is nothing to compare. Each seat's reason is shown below.</div>`;
+  }
+  if (failure === "interrupted") {
+    return `<div class="card end-banner warn" role="status"><strong>Run interrupted.</strong> The Arena server restarted mid-run, so unfinished seats stopped. Results so far are shown; start a new run to finish.</div>`;
+  }
+  return "";
+}
+
+function truncatedChip(c: CandidateResult): string {
+  return isTruncated(c)
+    ? `<span class="pill warn" title="This answer hit the output-token limit${c.stopReason ? ` (stop reason: ${esc(c.stopReason)})` : ""} and is cut off.">Truncated</span>`
+    : "";
+}
+
 function renderOverview(state: ViewState, nowMs: number): string {
   const run = state.activeRun;
   const round = latestRound(run);
@@ -1073,6 +1114,8 @@ function renderOverview(state: ViewState, nowMs: number): string {
   if (racing) {
     return `${renderRaceLanes(state, run, round, nowMs)}${promptDisclosure}`;
   }
+
+  const endBanner = renderRunEndBanner(run);
 
   // Completed / Post-Race Overview
   const summaryStrip = `
@@ -1118,7 +1161,7 @@ function renderOverview(state: ViewState, nowMs: number): string {
             <div class="row">
               <div class="row-left">
                 ${seatIconHtml(run, c)}
-                <span class="seat-title">${esc(shortSeatName(c.label))}</span>
+                <span class="seat-title">${esc(shortSeatName(c.label))}</span>${truncatedChip(c)}
               </div>
               ${scorePill}
             </div>
@@ -1229,7 +1272,7 @@ function renderOverview(state: ViewState, nowMs: number): string {
     `;
   }
 
-  return `${summaryStrip}<div class="seat-grid">${seatsHtml}</div>${judgeHtml}${promptDisclosure}`;
+  return `${endBanner}${summaryStrip}<div class="seat-grid">${seatsHtml}</div>${judgeHtml}${promptDisclosure}`;
 }
 
 function renderClaimMap(state: ViewState, deps: ViewDeps): string {
@@ -1437,7 +1480,7 @@ function renderCandidates(state: ViewState, deps: ViewDeps): string {
       <div class="row">
         <div class="row-left">
           ${seatIconHtml(run, active)}
-          <strong style="font-size:13px">${esc(shortSeatName(active.label))}</strong>
+          <strong style="font-size:13px">${esc(shortSeatName(active.label))}</strong>${truncatedChip(active)}
           ${badge ? `<span class="pill ${badge.cls}">${esc(badge.text)}</span>` : ""}
         </div>
         ${score ? `<span class="pill mono ${rank === 1 ? "ok" : "info"}">${esc(num(score.totalScore))}/${maxPoints}</span>` : ""}

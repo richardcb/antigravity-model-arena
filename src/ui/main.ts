@@ -552,9 +552,27 @@ app.ontoolinput = () => {
   render(true);
 };
 
+/**
+ * Newer servers keep LLM-visible arena_* results free of run data (it leaked the unblinded
+ * vendor map to the coordinating model) and return only { activeRunId, refresh: true }.
+ * Those results are a cue to load full state through the app-only app_get_state tool.
+ */
+function isRefreshOnlyPayload(sc: Record<string, unknown> | undefined): boolean {
+  if (!sc || "activeRun" in sc) return false;
+  return sc.refresh === true || "activeRunId" in sc;
+}
+
 app.ontoolresult = (result) => {
   state.busy = null;
-  applyPayload(result.structuredContent as Record<string, unknown> | undefined);
+  const sc = result.structuredContent as Record<string, unknown> | undefined;
+  if (isRefreshOnlyPayload(sc)) {
+    const runId = typeof sc!.activeRunId === "string" && sc!.activeRunId ? sc!.activeRunId : undefined;
+    render(true);
+    void refreshState(runId, true);
+    return;
+  }
+  // Older servers embed the run directly.
+  applyPayload(sc);
 };
 
 app.onhostcontextchanged = (ctx) => {

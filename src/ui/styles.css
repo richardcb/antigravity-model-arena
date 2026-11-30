@@ -321,6 +321,21 @@ button.sm {
   padding: 11px 12px;
 }
 
+.end-banner {
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.end-banner.danger {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.end-banner.warn {
+  border-color: var(--warn);
+  background: var(--warn-bg);
+}
+
 .error-card {
   display: flex;
   flex-direction: column;
