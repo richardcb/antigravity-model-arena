@@ -55,6 +55,58 @@ export interface CompletionResult {
   durationMs: number;
 }
 
+/** What a provider loop has accumulated so far; read when the loop throws. */
+export interface RunTracker {
+  modelUsed: string;
+  usage: TokenUsage;
+  toolTrace: ToolTraceEntry[];
+  turnMetrics: TurnMetric[];
+}
+
+function newRunTracker(model: string): RunTracker {
+  return { modelUsed: model, usage: zeroUsage(), toolTrace: [], turnMetrics: [] };
+}
+
+/**
+ * Thrown by runProviderCompletion when a provider call fails. Carries what was
+ * already spent and done before the failure (as own properties) so the caller
+ * can bill the seat honestly. The original error is kept as `cause`; its
+ * `name`, `message`, `status` and `bodyText` are copied so existing checks
+ * (AbortError / TimeoutError names, HTTP status) keep working.
+ */
+export class ProviderRunError extends Error {
+  partialUsage: TokenUsage;
+  partialModelUsed: string;
+  partialToolTrace: ToolTraceEntry[];
+  partialTurnMetrics: TurnMetric[];
+  status?: number;
+  bodyText?: string;
+
+  constructor(
+    cause: unknown,
+    partial: { usage: TokenUsage; modelUsed: string; toolTrace: ToolTraceEntry[]; turnMetrics: TurnMetric[] },
+    message?: string
+  ) {
+    const causeRec = (cause && typeof cause === "object" ? cause : {}) as {
+      name?: unknown;
+      message?: unknown;
+      status?: unknown;
+      bodyText?: unknown;
+    };
+    super(
+      message ?? (typeof causeRec.message === "string" && causeRec.message ? causeRec.message : String(cause)),
+      { cause }
+    );
+    this.name = typeof causeRec.name === "string" && causeRec.name ? causeRec.name : "ProviderRunError";
+    this.partialUsage = { ...partial.usage };
+    this.partialModelUsed = partial.modelUsed;
+    this.partialToolTrace = [...partial.toolTrace];
+    this.partialTurnMetrics = [...partial.turnMetrics];
+    if (typeof causeRec.status === "number") this.status = causeRec.status;
+    if (typeof causeRec.bodyText === "string") this.bodyText = causeRec.bodyText;
+  }
+}
+
 const ENDPOINTS: Record<ApiProviderId, { chat: string; responses?: string; models: string }> = {
   anthropic: {
     chat: "https://api.anthropic.com/v1/messages",
@@ -885,14 +937,15 @@ export function prepareAnthropicTurnMessages(
 async function runAnthropic(
   req: CompletionRequest,
   apiKey: string,
-  model: string
+  model: string,
+  tracker: RunTracker = newRunTracker(model)
 ): Promise<CompletionResult> {
   const started = Date.now();
   const maxTokens = req.maxTokens ?? 16384;
   const maxTurns = req.toolsEnabled ? (req.maxToolTurns ?? DEFAULT_MAX_TOOL_TURNS) : 1;
   let totalUsage = zeroUsage();
-  const toolTrace: ToolTraceEntry[] = [];
-  const turnMetrics: TurnMetric[] = [];
+  const toolTrace = tracker.toolTrace;
+  const turnMetrics = tracker.turnMetrics;
 
   const messages: AnthropicMessage[] = [
     { role: "user", content: req.userPrompt },
@@ -987,6 +1040,7 @@ async function runAnthropic(
       outputTokens: outTok,
       estimatedCostUsd: estimateCostUsd(model, effectiveInTok, outTok),
     });
+    tracker.usage = totalUsage;
 
     const blocks = data.content ?? [];
     const textParts = blocks.filter((b) => b.type === "text" && b.text).map((b) => b.text!);
@@ -1104,14 +1158,15 @@ async function runAnthropic(
 async function runOpenAiResponses(
   req: CompletionRequest,
   apiKey: string,
-  model: string
+  model: string,
+  tracker: RunTracker = newRunTracker(model)
 ): Promise<CompletionResult> {
   const started = Date.now();
   const maxTokens = req.maxTokens ?? 16384;
   const maxTurns = req.toolsEnabled ? (req.maxToolTurns ?? DEFAULT_MAX_TOOL_TURNS) : 1;
   let totalUsage = zeroUsage();
-  const toolTrace: ToolTraceEntry[] = [];
-  const turnMetrics: TurnMetric[] = [];
+  const toolTrace = tracker.toolTrace;
+  const turnMetrics = tracker.turnMetrics;
 
   const tools = req.toolsEnabled ? toOpenAiResponsesTools(CANDIDATE_TOOL_DEFINITIONS) : undefined;
   let previousResponseId: string | undefined;
@@ -1236,6 +1291,7 @@ async function runOpenAiResponses(
       outputTokens: outTok,
       estimatedCostUsd: estimateCostUsd(model, effectiveIn, outTok),
     });
+    tracker.usage = totalUsage;
 
     const outputs = data.output ?? [];
     const textChunks: string[] = [];
@@ -1347,14 +1403,15 @@ async function runOpenAiResponses(
 async function runOpenAiCompatible(
   req: CompletionRequest,
   apiKey: string,
-  model: string
+  model: string,
+  tracker: RunTracker = newRunTracker(model)
 ): Promise<CompletionResult> {
   const started = Date.now();
   const maxTokens = req.maxTokens ?? 4096;
   const maxTurns = req.toolsEnabled ? (req.maxToolTurns ?? DEFAULT_MAX_TOOL_TURNS) : 1;
   let totalUsage = zeroUsage();
-  const toolTrace: ToolTraceEntry[] = [];
-  const turnMetrics: TurnMetric[] = [];
+  const toolTrace = tracker.toolTrace;
+  const turnMetrics = tracker.turnMetrics;
 
   const messages: Array<Record<string, unknown>> = [
     { role: "system", content: req.systemPrompt },
@@ -1470,6 +1527,7 @@ async function runOpenAiCompatible(
       outputTokens: outTok,
       estimatedCostUsd: tickCost,
     });
+    tracker.usage = totalUsage;
 
     const msg = data.choices?.[0]?.message;
     const turnText = typeof msg?.content === "string" ? msg.content : "";
@@ -1630,14 +1688,15 @@ function toGeminiTools(defs: CandidateToolDefinition[]) {
 async function runGemini(
   req: CompletionRequest,
   apiKey: string,
-  model: string
+  model: string,
+  tracker: RunTracker = newRunTracker(model)
 ): Promise<CompletionResult> {
   const started = Date.now();
   const maxTokens = req.maxTokens ?? 16384;
   const maxTurns = req.toolsEnabled ? (req.maxToolTurns ?? DEFAULT_MAX_TOOL_TURNS) : 1;
   let totalUsage = zeroUsage();
-  const toolTrace: ToolTraceEntry[] = [];
-  const turnMetrics: TurnMetric[] = [];
+  const toolTrace = tracker.toolTrace;
+  const turnMetrics = tracker.turnMetrics;
 
   const contents: Array<{ role: "user" | "model"; parts: Array<Record<string, unknown>> }> = [
     { role: "user", parts: [{ text: req.userPrompt }] },
@@ -1776,6 +1835,7 @@ async function runGemini(
         outputTokens: u.outputTokens,
         estimatedCostUsd: u.costUsd,
       });
+      tracker.usage = totalUsage;
     };
     accountGeminiUsage(data);
 
@@ -1918,26 +1978,41 @@ export async function runProviderCompletion(req: CompletionRequest): Promise<Com
     );
   }
 
-  const execute = (model: string) =>
+  const execute = (runReq: CompletionRequest, model: string, tracker: RunTracker) =>
     req.provider === "anthropic"
-      ? runAnthropic(req, key, model)
+      ? runAnthropic(runReq, key, model, tracker)
       : req.provider === "openai"
-      ? runOpenAiResponses(req, key, model)
+      ? runOpenAiResponses(runReq, key, model, tracker)
       : req.provider === "gemini"
-      ? runGemini(req, key, model)
-      : runOpenAiCompatible(req, key, model);
+      ? runGemini(runReq, key, model, tracker)
+      : runOpenAiCompatible(runReq, key, model, tracker);
 
+  const firstTracker = newRunTracker(req.model);
   try {
-    return await execute(req.model);
+    return await execute(req, req.model, firstTracker);
   } catch (err) {
     const e = err as Error & { status?: number; bodyText?: string };
     if (e.status && isModelNotFoundError(e.status, e.bodyText ?? e.message)) {
       const discovered = await discoverProviderModels(req.dataDir, req.provider, true, req.signal);
       const fallback = pickBestFallbackModel(req.provider, discovered.models, req.model);
       if (fallback && fallback.toLowerCase() !== req.model.toLowerCase()) {
-        return await execute(fallback);
+        // Whatever the first attempt spent is still owed: carry it into the retried run.
+        const priorUsage = firstTracker.usage;
+        const fallbackReq: CompletionRequest = req.onTurnProgress
+          ? { ...req, onTurnProgress: (info) => req.onTurnProgress!({ ...info, usage: addUsage(priorUsage, info.usage) }) }
+          : req;
+        const fallbackTracker = newRunTracker(fallback);
+        try {
+          const res = await execute(fallbackReq, fallback, fallbackTracker);
+          return { ...res, usage: addUsage(priorUsage, res.usage) };
+        } catch (fallbackErr) {
+          throw new ProviderRunError(fallbackErr, {
+            ...fallbackTracker,
+            usage: addUsage(priorUsage, fallbackTracker.usage),
+          });
+        }
       }
     }
-    throw err;
+    throw new ProviderRunError(err, firstTracker);
   }
 }

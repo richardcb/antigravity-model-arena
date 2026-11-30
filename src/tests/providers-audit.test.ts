@@ -10,6 +10,7 @@ import {
   normalizeChatCompletionsFinishReason,
   normalizeGeminiFinishReason,
   normalizeOpenAiResponsesFinishReason,
+  ProviderRunError,
   parseToolCallArguments,
   runProviderCompletion,
 } from "../server/providers.js";
@@ -379,6 +380,128 @@ test("tool arguments: invalid JSON is reported back to the model instead of runn
       assert.equal(res.toolTrace[0].ok, false);
       assert.match(res.toolTrace[0].error ?? "", /Invalid JSON/);
     }
+  } finally {
+    globalThis.fetch = origFetch;
+    env.cleanup();
+  }
+});
+
+test("partial spend: a failure after earlier turns throws ProviderRunError carrying usage, model, trace and turn metrics", async () => {
+  const env = withEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    for (const provider of Object.keys(MODELS) as ApiProviderId[]) {
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls++;
+        if (calls === 1) return json(toolCallTurn(provider));
+        return json({ error: { message: "invalid request: context too long" } }, 400);
+      }) as typeof fetch;
+
+      let caught: unknown;
+      try {
+        await runProviderCompletion({
+          dataDir: env.dataDir,
+          provider,
+          model: MODELS[provider],
+          effort: "low",
+          systemPrompt: "sys",
+          userPrompt: "read note.txt",
+          toolsEnabled: true,
+          workspacePath: env.ws,
+          outputDir: env.out,
+          maxToolTurns: 3,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof ProviderRunError, `${provider}: expected ProviderRunError`);
+      const e = caught as ProviderRunError;
+      for (const prop of ["partialUsage", "partialModelUsed", "partialToolTrace", "partialTurnMetrics"]) {
+        assert.ok(Object.hasOwn(e, prop), `${provider}: ${prop} must be an own property`);
+      }
+      assert.equal(e.status, 400);
+      assert.match(e.message, /HTTP 400/);
+      assert.equal(e.partialModelUsed, MODELS[provider]);
+      assert.equal(e.partialUsage.inputTokens, 10, `${provider}: turn-1 input tokens kept`);
+      assert.equal(e.partialUsage.outputTokens, 10);
+      assert.ok(e.partialUsage.estimatedCostUsd > 0, `${provider}: turn-1 cost kept`);
+      assert.equal(e.partialToolTrace.length, 1);
+      assert.equal(e.partialTurnMetrics.length, 1);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    env.cleanup();
+  }
+});
+
+test("partial spend: a model-not-found restart carries the first attempt's usage into the total", async () => {
+  const env = withEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    const seen: string[] = [];
+    let fallbackFails = false;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.includes("/models?")) {
+        return json({
+          models: [
+            { name: "models/gemini-3.9-flash", supportedGenerationMethods: ["generateContent"] },
+          ],
+        });
+      }
+      seen.push(u);
+      if (u.includes("gemini-3.8-flash")) {
+        if (seen.length === 1) {
+          // First attempt spends tokens (a malformed turn), then the retry finds the model gone.
+          return json({
+            candidates: [{ finishReason: "MALFORMED_FUNCTION_CALL", content: { parts: [] } }],
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 5 },
+          });
+        }
+        return json(
+          { error: { code: 404, message: "models/gemini-3.8-flash is not found for API version v1beta", status: "NOT_FOUND" } },
+          404
+        );
+      }
+      if (fallbackFails) return json({ error: { message: "bad request" } }, 400);
+      return json(textTurn("gemini", "From the fallback."));
+    }) as typeof fetch;
+
+    const res = await runProviderCompletion({
+      dataDir: env.dataDir,
+      provider: "gemini",
+      model: "gemini-3.8-flash",
+      effort: "low",
+      systemPrompt: "sys",
+      userPrompt: "hi",
+      toolsEnabled: false,
+    });
+    assert.equal(res.modelUsed, "gemini-3.9-flash");
+    assert.equal(res.text, "From the fallback.");
+    assert.equal(res.usage.inputTokens, 110, "first attempt's 100 input tokens are kept");
+    assert.equal(res.usage.outputTokens, 15);
+
+    seen.length = 0;
+    fallbackFails = true;
+    await assert.rejects(
+      () =>
+        runProviderCompletion({
+          dataDir: env.dataDir,
+          provider: "gemini",
+          model: "gemini-3.8-flash",
+          effort: "low",
+          systemPrompt: "sys",
+          userPrompt: "hi",
+          toolsEnabled: false,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ProviderRunError);
+        assert.equal(err.partialModelUsed, "gemini-3.9-flash");
+        assert.equal(err.partialUsage.inputTokens, 100, "first attempt's spend survives a failed fallback");
+        return true;
+      }
+    );
   } finally {
     globalThis.fetch = origFetch;
     env.cleanup();
