@@ -72,6 +72,7 @@ function showToast(msg: string) {
 
 function applyPayload(sc: Record<string, unknown> | undefined) {
   if (!sc) return;
+  state.loaded = true;
   const oldTotalCost = state.activeRun?.totalEstimatedCostUsd ?? 0;
 
   if ("activeRun" in sc) {
@@ -137,7 +138,9 @@ function applyPayload(sc: Record<string, unknown> | undefined) {
   prevDisplayedTotalCost = newTotalCost;
 }
 
-async function refreshState(runId?: string, silent = false) {
+let lastRefreshError = "";
+
+async function refreshState(runId?: string, silent = false): Promise<boolean> {
   if (!silent) {
     state.isRefreshing = true;
     render(true);
@@ -147,11 +150,15 @@ async function refreshState(runId?: string, silent = false) {
       name: "app_get_state",
       arguments: runId ? { run_id: runId } : {},
     });
+    if (res.isError) throw new Error(toolErrorText(res, "Server returned an error"));
     applyPayload(res.structuredContent as Record<string, unknown> | undefined);
+    return true;
   } catch (err) {
+    lastRefreshError = err instanceof Error ? err.message : String(err);
     if (!silent) {
-      showToast(`Refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(`Refresh failed: ${lastRefreshError}`);
     }
+    return false;
   } finally {
     if (!silent) {
       state.isRefreshing = false;
@@ -223,7 +230,7 @@ function tickLiveTelemetry() {
 
 
 function render(force = false): boolean {
-  const sig = computeSignature(state);
+  const sig = computeSignature(state, Date.now());
   if (!force && sig === prevRenderedSignature) {
     return false;
   }
@@ -552,6 +559,13 @@ app.ontoolinput = () => {
   render(true);
 };
 
+// If the user or host cancels the tool call, no result will arrive: never leave `busy` stuck.
+app.ontoolcancelled = (params) => {
+  state.busy = null;
+  const reason = (params as { reason?: unknown } | undefined)?.reason;
+  showToast(typeof reason === "string" && reason ? `Arena action cancelled: ${reason}` : "Arena action cancelled.");
+};
+
 /**
  * Newer servers keep LLM-visible arena_* results free of run data (it leaked the unblinded
  * vendor map to the coordinating model) and return only { activeRunId, refresh: true }.
@@ -580,9 +594,21 @@ app.onhostcontextchanged = (ctx) => {
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
+const POLL_MS = 1800;
+
+function isPaneHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
 async function boot() {
   render(true);
-  await app.connect();
+  try {
+    await app.connect();
+  } catch (err) {
+    state.connectError = err instanceof Error ? err.message : String(err);
+    render(true);
+    return;
+  }
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
@@ -590,22 +616,35 @@ async function boot() {
   const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
   state.canMessage = Boolean(caps?.message);
   state.canUpdateContext = Boolean(caps?.updateModelContext);
+  state.canOpenLinks = Boolean(caps?.openLinks);
 
   if (!state.activeRun) {
-    await refreshState(undefined, true);
+    const ok = await refreshState(undefined, true);
+    if (!ok && !state.loaded) {
+      state.loaded = true;
+      showToast(`Could not load Arena state: ${lastRefreshError || "unknown error"}. Press Refresh to retry.`);
+    }
   } else {
     render(true);
   }
 
   // Smooth 10Hz client-side telemetry ticker (patches only timer & lane bar nodes!)
-  setInterval(tickLiveTelemetry, 100);
-
-  // Background state poll every 1.8s while a run is actively executing
   setInterval(() => {
+    if (!isPaneHidden()) tickLiveTelemetry();
+  }, 100);
+
+  // Background state poll while a run is actively executing; paused while the pane is hidden.
+  setInterval(() => {
+    if (isPaneHidden()) return;
     if (isRunActive(state.activeRun)) {
-      void refreshState(state.activeRun?.id, true);
+      void refreshState(state.activeRun?.id, true).then(() => render(false));
     }
-  }, 1800);
+  }, POLL_MS);
+
+  document.addEventListener("visibilitychange", () => {
+    if (!isPaneHidden() && isRunActive(state.activeRun)) void refreshState(state.activeRun?.id, true);
+  });
 }
 
 void boot();
+

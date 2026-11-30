@@ -91,6 +91,8 @@ export interface Pane {
   check: (selector: string, checked: boolean) => Promise<void>;
   select: (selector: string, value: string) => Promise<void>;
   q: <T extends Element = HTMLElement>(selector: string) => T | null;
+  /** Fire every captured setInterval callback once (pane ticker + poller), then settle. */
+  tickIntervals: () => Promise<void>;
   text: () => string;
 }
 
@@ -167,6 +169,16 @@ export async function bootPane(opts: {
     settle,
     q,
     text: () => (root.textContent ?? "").replace(/\s+/g, " "),
+    tickIntervals: async () => {
+      for (const fn of [...host.intervals]) {
+        try {
+          fn();
+        } catch {
+          // jsdom-internal timers may also be captured; ignore them
+        }
+      }
+      await settle();
+    },
     click: async (sel) => {
       const el = q(sel);
       if (!el) throw new Error(`click: no element for ${sel}`);

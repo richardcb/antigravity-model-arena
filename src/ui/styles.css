@@ -807,6 +807,38 @@ button.sm {
   text-overflow: ellipsis;
 }
 
+.seat-error-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: var(--danger-bg);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.seat-error-hint {
+  color: var(--fg-1);
+}
+
+.seat-error-block summary {
+  cursor: pointer;
+  font-size: 10.5px;
+  color: var(--fg-2);
+}
+
+.reaction-errors {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.no-key-warning {
+  color: var(--danger);
+}
+
 /* ── Cross-Vendor Judge Scorecard (Strictly Aligned Columns) ──────── */
 .judge-card {
   border: 1px solid var(--border-1);

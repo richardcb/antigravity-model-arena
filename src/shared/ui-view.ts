@@ -171,6 +171,12 @@ export interface ViewState {
   settingsDraft: SettingsDraft | null;
   /** Editable preview of a chat message (Synthesize / Round 2) awaiting the user's Send. */
   composer: { kind: "synthesize" | "round2"; text: string } | null;
+  /** Host supports ui/open-link (links in responses open through the host). */
+  canOpenLinks: boolean;
+  /** False until the first state payload arrives from the host/server. */
+  loaded: boolean;
+  /** Set if connecting to the host failed; rendered as a blocking error card. */
+  connectError: string | null;
   /** Memo of first-seen start times for seats that have no server timestamp (key: runId:round:label). */
   seatFirstSeenMs: Map<string, number>;
 }
@@ -208,6 +214,9 @@ export function createInitialViewState(): ViewState {
     settingsDraft: null,
     seatFirstSeenMs: new Map(),
     composer: null,
+    canOpenLinks: false,
+    loaded: false,
+    connectError: null,
   };
 }
 
@@ -806,10 +815,15 @@ export function renderMarkdown(md: string): string {
 export const defaultViewDeps: ViewDeps = { markdown: renderMarkdown, inline: formatInlineMd };
 
 // ── Render signature (skip identical re-renders) ─────────────────────
-export function computeSignature(state: ViewState): string {
+export function computeSignature(state: ViewState, nowMs = 0): string {
   const run = state.activeRun;
   const round = latestRound(run);
   return JSON.stringify({
+    loaded: state.loaded,
+    connectError: state.connectError,
+    stalled: nowMs ? isStalled(run, nowMs) : false,
+    reactionErrors: Object.keys(round?.reactionErrors ?? {}).length,
+    updatedAt: run?.updatedAt ?? "",
     tab: state.tab,
     claimFilter: state.claimFilter,
     selCand: state.selectedCandidateLabel,
@@ -861,7 +875,9 @@ function renderTopbar(state: ViewState): string {
     state.providers.filter((p) => p.configured && p.enabled && p.provider !== "gemini-native").length +
     (state.providers.some((p) => p.provider === "gemini-native" && p.enabled) ? 1 : 0);
 
-  let statusPill = `<span class="pill mono ${readyCount >= 3 ? "ok" : "warn"}">${readyCount}/4 ready</span>`;
+  let statusPill = state.loaded
+    ? `<span class="pill mono ${readyCount >= 3 ? "ok" : "warn"}">${readyCount}/4 ready</span>`
+    : `<span class="pill mono">Loading…</span>`;
   if (run && round && !inSettings) {
     const doneCount = round.candidates.filter((c) => c.status === "completed").length;
     const total = round.candidates.length;
@@ -1004,7 +1020,7 @@ function renderRaceLanes(state: ViewState, run: ArenaRun, round: ArenaRound, now
       } else if (c.status === "running") {
         tagHtml = `<span class="pill info mono"><span class="pill-dot pulse"></span>${esc(latestToolActivity(c))}</span>`;
       } else if (c.status === "failed") {
-        tagHtml = `<span class="pill danger">Failed</span>`;
+        tagHtml = `<span class="pill danger" title="${esc(c.error ?? "")}">${c.error ? `Failed: ${esc(explainSeatError(c.error).headline)}` : "Failed"}</span>`;
       }
 
       const costDisplay =
@@ -1057,6 +1073,112 @@ function renderRaceLanes(state: ViewState, run: ArenaRun, round: ArenaRound, now
   `;
 }
 
+/** An active run whose server-side updatedAt has not moved for this long is flagged as stalled. */
+export const STALL_MS = 5 * 60_000;
+
+export function isStalled(run: ArenaRun | null, nowMs: number): boolean {
+  if (!run || !isRunActive(run)) return false;
+  const updated = Date.parse(run.updatedAt);
+  return Number.isFinite(updated) && nowMs - updated >= STALL_MS;
+}
+
+function renderStallBanner(run: ArenaRun, nowMs: number): string {
+  if (!isStalled(run, nowMs)) return "";
+  const mins = Math.floor((nowMs - Date.parse(run.updatedAt)) / 60_000);
+  return `<div class="card end-banner warn" role="status"><strong>Possibly stalled.</strong> No progress from the server for ${mins} min. A provider may be hanging or the server may have stopped; press Refresh, or check the conversation for errors.</div>`;
+}
+
+// ── Failure explanations ─────────────────────────────────────────────
+const SEAT_ERROR_RULES: Array<{ re: RegExp; headline: string; hint: string }> = [
+  {
+    re: /no api key|missing (api )?key|not configured|api key is required/i,
+    headline: "No API key",
+    hint: "No API key is configured for this provider. Add one in Keys.",
+  },
+  {
+    re: /\b40[13]\b|unauthori[sz]ed|forbidden|invalid[ _-]?(x-)?api[ _-]?key|incorrect api key|authentication|permission[ _-]denied/i,
+    headline: "Key rejected",
+    hint: "The provider rejected the API key (401/403). Check or replace the key in Keys.",
+  },
+  {
+    re: /\b429\b|rate[ _-]?limit|too many requests|quota|resource[ _-]?exhausted|insufficient[ _-]?(credit|balance)/i,
+    headline: "Rate limited",
+    hint: "Rate limited or out of quota (429). Wait a minute and retry, or check the provider's billing and limits.",
+  },
+  {
+    re: /timed? ?out|timeout|aborterror|operation was aborted|etimedout|deadline/i,
+    headline: "Timed out",
+    hint: "The request timed out before the model finished. Lower the effort or retry.",
+  },
+  {
+    re: /\b404\b|model[^.]{0,40}not (found|exist)|does not exist|unknown model|model_not_found/i,
+    headline: "Model not found",
+    hint: "The configured model ID was not found for this key. Pick another model in Keys.",
+  },
+  {
+    re: /\b5\d\d\b|overloaded|service unavailable|internal server error|bad gateway/i,
+    headline: "Provider error",
+    hint: "The provider returned a server error. Retrying later usually works.",
+  },
+  {
+    re: /enotfound|econnrefused|econnreset|fetch failed|network|socket hang up/i,
+    headline: "Network error",
+    hint: "The provider could not be reached (network error).",
+  },
+];
+
+/** Plain-language reading of a seat's raw error string. */
+export function explainSeatError(raw: unknown): { headline: string; hint: string } {
+  const s = toText(raw);
+  for (const rule of SEAT_ERROR_RULES) if (rule.re.test(s)) return { headline: rule.headline, hint: rule.hint };
+  return { headline: "Seat failed", hint: "This seat failed. The raw error is below." };
+}
+
+/** Error block: plain-language line plus the raw detail, collapsed. */
+export function seatErrorBlock(raw: string): string {
+  const { hint } = explainSeatError(raw);
+  return `
+    <div class="seat-error-block" role="note">
+      <div class="seat-error-hint">${esc(hint)}</div>
+      <details>
+        <summary>Raw error</summary>
+        <pre class="error-detail">${esc(raw)}</pre>
+      </details>
+    </div>
+  `;
+}
+
+/** Chips for seats whose peer-reaction call failed (round.reactionErrors). */
+function reactionErrorChips(round: ArenaRound): string {
+  const entries = Object.entries(round.reactionErrors ?? {});
+  if (!entries.length) return "";
+  return `
+    <div class="reaction-errors" role="note">
+      <span class="tiny">Reactions missing from ${entries.length} ${entries.length === 1 ? "seat" : "seats"}:</span>
+      ${entries
+        .map(
+          ([label, err]) =>
+            `<span class="pill danger" title="${esc(err)}">${esc(shortSeatName(label))}: ${esc(explainSeatError(err).headline)}</span>`
+        )
+        .join("")}
+    </div>
+  `;
+}
+
+/** Settings warning: a seat that is enabled but has no key will fail at run time. */
+function noKeyWarningHtml(
+  p: ApiProviderId,
+  st: ProviderStatus | undefined,
+  pd: ProviderDraft,
+  draft: SettingsDraft
+): string {
+  if (!pd.enabled || st?.configured || pd.key.trim()) return "";
+  if (p === "gemini" && draft.includeNativeGemini) {
+    return `<div class="tiny" style="color:var(--fg-2)">No key: this seat will use Antigravity's built-in Gemini instead.</div>`;
+  }
+  return `<div class="tiny no-key-warning" role="note">Enabled but no key: this seat will fail. Paste a key or switch it off.</div>`;
+}
+
 /** One-line explanation for runs that ended without a normal result. */
 export function renderRunEndBanner(run: ArenaRun): string {
   const failure = isTerminalFailure(run);
@@ -1079,6 +1201,14 @@ function renderOverview(state: ViewState, nowMs: number): string {
   const run = state.activeRun;
   const round = latestRound(run);
   if (!run || !round) {
+    if (!state.loaded) {
+      return `
+        <div class="empty-state" role="status" aria-live="polite">
+          <strong><span class="pill-dot pulse"></span> Loading Arena state…</strong>
+          <div class="muted">Connecting to the Model Arena server.</div>
+        </div>
+      `;
+    }
     const missing = state.providers.filter((p) => !p.configured && p.provider !== "gemini-native");
     return `
       <div class="empty-state">
@@ -1112,10 +1242,10 @@ function renderOverview(state: ViewState, nowMs: number): string {
   `;
 
   if (racing) {
-    return `${renderRaceLanes(state, run, round, nowMs)}${promptDisclosure}`;
+    return `${renderStallBanner(run, nowMs)}${renderRaceLanes(state, run, round, nowMs)}${promptDisclosure}`;
   }
 
-  const endBanner = renderRunEndBanner(run);
+  const endBanner = renderStallBanner(run, nowMs) + renderRunEndBanner(run);
 
   // Completed / Post-Race Overview
   const summaryStrip = `
@@ -1150,7 +1280,9 @@ function renderOverview(state: ViewState, nowMs: number): string {
       const slotHtml = badge
         ? `<span class="pill ${badge.cls}">${esc(badge.text)}</span>`
         : c.error
-        ? `<span class="seat-error" title="${esc(c.error)}">${esc(c.error)}</span>`
+        ? `<span class="seat-error">${esc(explainSeatError(c.error).headline)}</span>`
+        : c.status === "running" || c.status === "pending"
+        ? `<span class="tiny">Stopped</span>`
         : `<span class="tiny">Locked</span>`;
 
       return `
@@ -1175,6 +1307,7 @@ function renderOverview(state: ViewState, nowMs: number): string {
             </div>
             <div class="seat-rank-slot">${slotHtml}</div>
           </div>
+          ${c.error ? seatErrorBlock(c.error) : ""}
 
           <div class="seat-actions">
             <button class="sm ${isBase ? "selected" : ""}" data-pick-base="${esc(c.label)}">${
@@ -1285,6 +1418,7 @@ function renderClaimMap(state: ViewState, deps: ViewDeps): string {
       <div class="empty-state">
         <strong>No peer reactions yet</strong>
         <div class="muted">Run blinded cross-model reactions to surface real disagreements across seats.</div>
+        ${reactionErrorChips(round)}
         <button class="primary" id="btn-run-reactions" ${state.busy ? "disabled" : ""}>Run Peer Reactions</button>
       </div>
     `;
@@ -1390,6 +1524,7 @@ function renderClaimMap(state: ViewState, deps: ViewDeps): string {
 
   return `
     ${filterBar}
+    ${reactionErrorChips(round)}
     <div class="row">
       <span class="muted">Check claims to carry into synthesis</span>
       <button class="sm" id="btn-run-reactions" ${state.busy ? "disabled" : ""}>Re-run</button>
@@ -1514,7 +1649,8 @@ function renderCandidates(state: ViewState, deps: ViewDeps): string {
         <strong style="font-size:12px">Response</strong>
         <button class="sm" id="btn-copy-cand">${state.copiedCandidate ? "Copied ✓" : "Copy"}</button>
       </div>
-      <div class="md-body">${deps.markdown(active.response || active.error || "_Pending response…_")}</div>
+      ${active.error ? seatErrorBlock(active.error) : ""}
+      <div class="md-body">${active.response ? deps.markdown(active.response) : `<p class="muted">${active.status === "failed" || active.error ? "No response: this seat failed." : "Pending response…"}</p>`}</div>
     </div>
 
     ${
@@ -1613,6 +1749,7 @@ function renderSettings(state: ViewState): string {
               </select>
             </div>
             ${modelHintHtml(pd.model, detected)}
+            ${noKeyWarningHtml(p, st, pd, draft)}
             ${discovered?.error ? `<div class="tiny" style="color:var(--danger)">${esc(discovered.error)}</div>` : ""}
           </div>
         </div>
@@ -1873,6 +2010,12 @@ export function buildRound2Message(run: ArenaRun, steeringPrompt: string, keys: 
  * visible error card instead of leaving the pane blank or stale.
  */
 export function renderApp(state: ViewState, nowMs: number, deps: ViewDeps = defaultViewDeps): string {
+  if (state.connectError) {
+    return renderErrorCard(
+      state.connectError,
+      "Model Arena could not connect to Antigravity. Close and reopen the side pane; if it keeps failing, restart the Arena plugin."
+    );
+  }
   try {
     const view: ViewState = {
       ...state,
