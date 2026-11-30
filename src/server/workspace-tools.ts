@@ -9,6 +9,8 @@ import {
   getPythonRuntime,
   getSandboxSupportDir,
   isProtectedPath,
+  makeProtectedPathMatcher,
+  platformBaseEnv,
   redactSecrets,
 } from "./sandbox.js";
 
@@ -210,6 +212,7 @@ function extractorEnv(): Record<string, string> {
     HOME: os.homedir(),
     PYTHONDONTWRITEBYTECODE: "1",
     ...(process.env.PYTHONPATH ? { PYTHONPATH: process.env.PYTHONPATH } : {}),
+    ...platformBaseEnv(),
   };
 }
 
@@ -222,8 +225,10 @@ function extractorEnv(): Record<string, string> {
 async function runPythonExtractor(code: string, absolutePath: string): Promise<string> {
   const runtime = getPythonRuntime();
   const cwd = path.join(getSandboxSupportDir(), "empty");
-  const { stdout } = await execSandboxed(runtime?.executable ?? "python3", ["-c", code, absolutePath], {
-    spec: { readPaths: [cwd], readFiles: [absolutePath], writePaths: [] },
+  // The sandbox mounts and allows resolved paths only, so hand the process the resolved path.
+  const realPath = fs.realpathSync(absolutePath);
+  const { stdout } = await execSandboxed(runtime?.executable ?? "python3", ["-c", code, realPath], {
+    spec: { readPaths: [cwd], readFiles: [realPath], writePaths: [] },
     cwd,
     env: extractorEnv(),
     timeoutMs: EXTRACTOR_TIMEOUT_MS,
@@ -443,6 +448,8 @@ export function listDirectoryTree(
   const resolvedRoot = fs.realpathSync(path.resolve(rootDir));
   const base = subpath ? assertWithinRoot(resolvedRoot, subpath) : resolvedRoot;
   const results: string[] = [];
+  const isProtected = makeProtectedPathMatcher();
+  if (isProtected(base)) return results;
 
   function walk(dir: string, depth: number) {
     if (results.length >= maxEntries || depth > maxDepth) return;
@@ -457,12 +464,19 @@ export function listDirectoryTree(
       if (results.length >= maxEntries) break;
       if (IGNORED_DIRS.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
+      // Keys and run state stay invisible even when the workspace contains them.
+      if (isProtected(full)) continue;
       const rel = path.relative(resolvedRoot, full);
       if (entry.isDirectory()) {
         results.push(`${rel}/`);
         walk(full, depth + 1);
       } else if (entry.isFile()) {
-        const size = fs.statSync(full).size;
+        let size = 0;
+        try {
+          size = fs.statSync(full).size;
+        } catch {
+          continue;
+        }
         results.push(`${rel} (${size} B)`);
       }
     }
@@ -480,6 +494,7 @@ export function searchDirectory(
   const matches: Array<{ file: string; line: number; text: string }> = [];
   const lowerQuery = query.toLowerCase();
   const root = fs.realpathSync(path.resolve(rootDir));
+  const isProtected = makeProtectedPathMatcher();
 
   function walk(dir: string, depth: number) {
     if (matches.length >= maxMatches || depth > 5) return;
@@ -493,12 +508,18 @@ export function searchDirectory(
       if (matches.length >= maxMatches) break;
       if (IGNORED_DIRS.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
+      if (isProtected(full)) continue;
       if (entry.isDirectory()) {
         walk(full, depth + 1);
       } else if (entry.isFile()) {
         const kind = detectKind(full);
         if (kind !== "text" && kind !== "csv" && kind !== "json") continue;
-        const stat = fs.statSync(full);
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(full);
+        } catch {
+          continue;
+        }
         if (stat.size > 2 * 1024 * 1024) continue;
         try {
           const lines = fs.readFileSync(full, "utf8").split(/\r?\n/);
@@ -755,6 +776,7 @@ export function compactMiddle(text: string, maxChars: number): string {
 function walkWorkspaceFiles(rootDir: string, maxDepth = 5, maxEntries = 200): WalkedWorkspaceFile[] {
   const root = fs.realpathSync(path.resolve(rootDir));
   const files: WalkedWorkspaceFile[] = [];
+  const isProtected = makeProtectedPathMatcher();
 
   function walk(dir: string, depth: number) {
     if (files.length >= maxEntries || depth > maxDepth) return;
@@ -776,6 +798,7 @@ function walkWorkspaceFiles(rootDir: string, maxDepth = 5, maxEntries = 200): Wa
         continue;
       }
       if (real !== root && !real.startsWith(root + path.sep)) continue;
+      if (isProtected(real)) continue;
       let stat: fs.Stats;
       try {
         stat = fs.statSync(real);
@@ -1059,7 +1082,8 @@ export function inspectWorkspace(
     } else if (f.kind === "csv") {
       let raw: string;
       try {
-        raw = fs.readFileSync(f.abs, "utf8");
+        // Bounded: a multi-gigabyte CSV must not be read whole on the server's only thread.
+        raw = readTextBounded(f.abs).text;
       } catch {
         continue;
       }
@@ -1223,6 +1247,11 @@ async function executeCandidateToolUnredacted(
       if (!workspacePath) return { ok: false, output: "No workspace directory was provided for this run." };
       const rel = String(args.path ?? "");
       const abs = assertWithinRoot(workspacePath, rel);
+      // The workspace may contain the plugin data directory (e.g. the workspace is the
+      // home directory). Keys, the hidden rubric and other seats' drafts stay unreadable.
+      if (isProtectedPath(abs)) {
+        return { ok: false, output: `Path is not available: ${rel}` };
+      }
       assertRegularFile(abs);
       const startLine = typeof args.start_line === "number" ? Math.max(1, Math.floor(args.start_line)) : undefined;
       const endLine = typeof args.end_line === "number" ? Math.max(1, Math.floor(args.end_line)) : undefined;
@@ -1347,9 +1376,11 @@ async function executeCandidateToolUnredacted(
               HOME: realOutputDir,
               TMPDIR: realOutputDir,
               PYTHONDONTWRITEBYTECODE: "1",
-              WORKSPACE_DIR: workspacePath ?? "",
+              // Resolved, because the sandbox exposes the workspace at its real path only.
+              WORKSPACE_DIR: workspacePath ? fs.realpathSync(path.resolve(workspacePath)) : "",
               OUTPUT_DIR: realOutputDir,
               ...(process.env.PYTHONPATH ? { PYTHONPATH: process.env.PYTHONPATH } : {}),
+              ...platformBaseEnv(),
             },
           }
         );
@@ -1476,27 +1507,44 @@ async function executeCandidateToolUnredacted(
   }
 }
 
+/**
+ * Lists the files a candidate left in its output directory. The directory is
+ * candidate-controlled, so this must never throw (an unreadable or oddly
+ * permissioned folder would otherwise take the whole stage down) and must stay
+ * bounded (a script can create any number of files).
+ */
 export function listCandidateArtifacts(outputDir: string): CandidateArtifact[] {
-  if (!fs.existsSync(outputDir)) return [];
   const artifacts: CandidateArtifact[] = [];
   const skipDirs = new Set(["Library", "__pycache__", ".cache"]);
-  function walk(dir: string) {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+  const MAX_ARTIFACTS = 500;
+  const MAX_DEPTH = 8;
+  function walk(dir: string, depth: number) {
+    if (depth > MAX_DEPTH || artifacts.length >= MAX_ARTIFACTS) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return; // missing or unreadable directory: nothing to list
+    }
+    for (const entry of entries) {
+      if (artifacts.length >= MAX_ARTIFACTS) return;
       if (entry.name.startsWith("_runner_") || entry.name.startsWith(".")) continue;
       if (entry.isDirectory() && skipDirs.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        walk(full);
+        walk(full, depth + 1);
       } else if (entry.isFile()) {
-        artifacts.push({
-          filename: path.relative(outputDir, full),
-          absolutePath: full,
-          bytes: fs.statSync(full).size,
-        });
+        let bytes = 0;
+        try {
+          bytes = fs.statSync(full).size;
+        } catch {
+          continue;
+        }
+        artifacts.push({ filename: path.relative(outputDir, full), absolutePath: full, bytes });
       }
     }
   }
-  walk(outputDir);
+  walk(outputDir, 0);
   artifacts.sort((a, b) => a.filename.localeCompare(b.filename));
   return artifacts;
 }

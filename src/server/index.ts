@@ -18,6 +18,8 @@ import {
   appendArenaRound,
   cancelRun,
   createArenaRun,
+  isRunOrphaned,
+  markRunInterrupted,
   executeApiCandidates,
   executeCrossJudge,
   executeFullPipeline,
@@ -74,12 +76,14 @@ function loadAppHtml(): string {
 }
 
 const VENDOR_WORDS =
-  /\b(anthropic|openai|xai|x\.ai|google|gemini[\w.-]*|claude[\w.-]*|gpt[\w.-]*|grok[\w.-]*|o[34](?:-mini)?)\b/gi;
+  /[\w.-]*(?:anthropic|openai|x\.ai|xai|google|gemini|vertex|claude|gpt|grok)[\w.-]*|\bo[34](?:-mini)?\b/gi;
 
 /**
  * Removes vendor and model names from text shown to the coordinating model
  * while a run is blinded. Provider errors are phrased as "openai HTTP 401...",
- * which would otherwise tie a seat label to a vendor.
+ * and their bodies name hosts ("generativelanguage.googleapis.com") and
+ * variables ("OPENAI_API_KEY"), any of which would tie a seat label to a vendor.
+ * Whole tokens containing a vendor name are replaced, not just the name.
  */
 export function scrubVendorNames(text: string, run: ArenaRun): string {
   let out = text;
@@ -100,7 +104,15 @@ export function findMetaTerms(text: string): string[] {
   return Array.from(found);
 }
 
+function latestRoundOf(run: ArenaRun) {
+  return run.rounds[run.rounds.length - 1];
+}
+
+const CANCELLED_GUIDANCE =
+  "The user stopped this run. Do not retry seats or run further stages unless the user asks for that; report what finished.";
+
 function statusGuidance(run: ArenaRun): string | null {
+  if (latestRoundOf(run)?.cancelledAt && run.status !== "interrupted") return CANCELLED_GUIDANCE;
   switch (run.status) {
     case "error":
       return "Fewer than two seats produced a usable answer, so there is nothing to compare. Check the per-seat errors below; fix the key or model in the Keys & Models tab, then call arena_run_candidates again (finished seats are kept and not re-billed).";
@@ -135,7 +147,13 @@ function summarizeRunForModel(run: ArenaRun): string {
       const identity = blind
         ? `${c.label} (blinded)`
         : `${c.label} (${c.provider}: ${c.model}${c.fallbackFrom ? `, substituted for unavailable ${c.fallbackFrom}` : ""})`;
-      const truncNote = c.truncated ? " · [CUT OFF at the output limit: the answer is incomplete]" : "";
+      const truncNote = !c.truncated
+        ? ""
+        : c.cutOffBy === "deadline"
+        ? " · [INCOMPLETE: stopped at the seat deadline; this is the text written so far]"
+        : c.cutOffBy === "straggler"
+        ? " · [INCOMPLETE: stopped after the other seats had answered; this is the text written so far]"
+        : " · [CUT OFF at the output limit: the answer is incomplete]";
       const cost = blind ? "" : ` · $${c.usage.estimatedCostUsd.toFixed(4)}`;
       const extra = c.error
         ? `FAILED: ${blind ? scrubVendorNames(c.error, run) : c.error}`
@@ -312,7 +330,21 @@ export function createArenaServer(cliDataDir?: string): McpServer {
   }
 
   /** Tells the coordinator what to do next once nothing is running in this process. */
+  /**
+   * Loads a run for reporting. A run still marked running that no live server
+   * process can be working on (crashed server, reused pid, an unexpected error
+   * mid-stage) is marked interrupted here rather than reported as running forever.
+   */
+  function loadRunForReport(runId: string): ArenaRun | null {
+    const run = store.loadRun(runId);
+    if (run && isRunOrphaned(run)) return markRunInterrupted(store, run);
+    return run;
+  }
+
   function settledHeader(run: ArenaRun, what: string): string {
+    if (latestRoundOf(run)?.cancelledAt && run.status !== "interrupted") {
+      return `Action: stop (the user cancelled this run; do not retry or continue unless they ask)`;
+    }
     if (run.status === "interrupted") {
       return `Action: rerun_needed (the server restarted mid-run; call arena_run_pipeline(run_id="${run.id}") again — finished seats are kept)`;
     }
@@ -611,7 +643,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
         return { isError: true, content: [{ type: "text", text: `Background job failed: ${jobError}` }] };
       }
 
-      const run = store.loadRun(run_id);
+      const run = stillRunning ? store.loadRun(run_id) : loadRunForReport(run_id);
       if (!run) return { isError: true, content: [{ type: "text", text: `Run not found: ${run_id}` }] };
       const header = stillRunning
         ? `Action: poll_again (API candidates still running — call arena_wait_run(run_id="${run_id}"))`
@@ -660,7 +692,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
         return { isError: true, content: [{ type: "text", text: `Background job failed: ${jobError}` }] };
       }
 
-      const run = store.loadRun(run_id);
+      const run = stillRunning ? store.loadRun(run_id) : loadRunForReport(run_id);
       if (!run) return { isError: true, content: [{ type: "text", text: `Run not found: ${run_id}` }] };
       const header = stillRunning
         ? `Action: poll_again (still running — call arena_wait_run(run_id="${run_id}"))`
@@ -711,7 +743,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
         return { isError: true, content: [{ type: "text", text: `Background job failed: ${jobError}` }] };
       }
 
-      const run = store.loadRun(run_id);
+      const run = stillRunning ? store.loadRun(run_id) : loadRunForReport(run_id);
       if (!run) return { isError: true, content: [{ type: "text", text: `Run not found: ${run_id}` }] };
       const header = stillRunning
         ? `Action: wait_timer (Full pipeline running in background — open Model Arena side pane to watch live, or schedule a single timer before calling arena_get_run(run_id="${run_id}"))`
@@ -925,7 +957,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
       _meta: INLINE_META,
     },
     async ({ run_id, include_full_responses }) => {
-      const run = store.loadRun(run_id);
+      const run = loadRunForReport(run_id);
       if (!run) {
         return { isError: true, content: [{ type: "text", text: `Run not found: ${run_id}` }] };
       }
@@ -937,7 +969,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
         );
         for (const c of latest.candidates) {
           const title = run.revealed ? `${c.label} (${c.provider}: ${c.model})` : c.label;
-          const cutOff = c.truncated ? "\n[This answer was cut off at the model's output limit.]" : "";
+          const cutOff = c.truncated ? "\n[This answer is incomplete: it was cut off before the model finished.]" : "";
           sections.push(
             `### ${title}\nOutput dir: \`${c.outputDir}\`${cutOff}\n\n${c.response || "(no response)"}${
               c.rationale ? `\n\n${c.rationale}` : ""

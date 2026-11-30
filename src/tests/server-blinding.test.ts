@@ -216,8 +216,11 @@ test("arena_cancel_run aborts in-flight seats and records them as cancelled", as
     const cancel = textOf(await client.callTool({ name: "arena_cancel_run", arguments: { run_id: runId } }));
     assert.match(cancel, /Cancelling run/);
     const settled = textOf(await client.callTool({ name: "arena_wait_run", arguments: { run_id: runId, timeout_seconds: 5 } }));
-    assert.match(settled, /Action: stop/);
+    assert.match(settled, /Action: stop \(the user cancelled this run/);
+    assert.match(settled, /The user stopped this run\. Do not retry seats/);
+    assert.doesNotMatch(settled, /fix the key or model/);
     const run = new RunStore(dataDir).loadRun(runId)!;
+    assert.ok(run.rounds[0].cancelledAt);
     for (const c of run.rounds[0].candidates) {
       assert.equal(c.status, "failed");
       assert.equal(c.error, "Cancelled.");
@@ -237,6 +240,13 @@ test("scrubVendorNames and findMetaTerms", () => {
     scrubVendorNames("openai HTTP 429 for gpt-6.2-sol; Anthropic claude-opus-5-5 overloaded; xAI grok-4.7", run),
     "[vendor] HTTP 429 for [model]; [vendor] [model] overloaded; [vendor] [vendor]"
   );
+  // Hosts and variable names that embed a vendor name are scrubbed whole.
+  const body = scrubVendorNames(
+    'gemini HTTP 429: {"service":"generativelanguage.googleapis.com"} or set OPENAI_API_KEY / ANTHROPIC_API_KEY',
+    run
+  );
+  assert.doesNotMatch(body, /google|openai|anthropic|gemini/i);
+  assert.match(body, /HTTP 429/);
   assert.deepEqual(findMetaTerms("Compare the Q4 plans and recommend one."), []);
   assert.deepEqual(findMetaTerms("The judge scores each candidate with the rubric.").sort(), ["candidate", "judge", "rubric"]);
 });

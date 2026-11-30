@@ -125,8 +125,13 @@ export interface CandidateResult {
   toolTrace: ToolTraceEntry[];
   turnMetrics?: TurnMetric[];
   stopReason?: string;
-  /** True when the answer was cut off at the model's output-token limit. */
+  /** True when the answer is incomplete (see `cutOffBy` for why). */
   truncated?: boolean;
+  /**
+   * Why a truncated answer stopped: the model's output-token limit, the seat
+   * deadline, or the straggler grace period (the last two keep the text streamed so far).
+   */
+  cutOffBy?: "output_limit" | "deadline" | "straggler";
   /**
    * Set when the configured model did not exist and a same-tier model answered
    * instead: the model id that was asked for (`model` is the one that ran).
@@ -222,6 +227,8 @@ export interface ArenaRound {
   reactionErrors?: Record<string, string>;
   /** Why the judge produced no verdict on its last attempt (e.g. incomplete scores). */
   judgeError?: string;
+  /** Set when the user stopped this round; cleared when a stage is started again. */
+  cancelledAt?: string;
   /**
    * Spend on stage results that were later replaced (a re-run judge, or reviews
    * invalidated by a re-run seat). Kept so the run total never under-reports.

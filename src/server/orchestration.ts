@@ -100,6 +100,12 @@ export function cancelRun(runId: string): { cancelled: boolean } {
   return { cancelled: true };
 }
 
+/** True while any stage of any round of this run is executing in this process. */
+export function isRunBusy(runId: string): boolean {
+  for (const key of activeStages.keys()) if (key.startsWith(`${runId}:`)) return true;
+  return false;
+}
+
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -112,6 +118,41 @@ function isPidAlive(pid: number): boolean {
 const RUNNING_STATUSES = new Set<ArenaRun["status"]>(["running_candidates", "running_reactions", "running_judge"]);
 
 /**
+ * Longer than any stage can legitimately go without writing run.json (the
+ * longest is one seat's 10-minute deadline). A "running" run older than this
+ * is dead even if its recorded pid has since been reused by another program.
+ */
+export const RUN_STALE_AFTER_MS = 20 * 60_000;
+
+/** A run marked as running that no live server process can still be working on. */
+export function isRunOrphaned(run: ArenaRun, nowMs = Date.now()): boolean {
+  if (!RUNNING_STATUSES.has(run.status)) return false;
+  if (isRunBusy(run.id)) return false;
+  const updatedMs = Date.parse(run.updatedAt);
+  const fresh = Number.isFinite(updatedMs) && nowMs - updatedMs < RUN_STALE_AFTER_MS;
+  const ownedByOtherLiveProcess =
+    typeof run.activePid === "number" && run.activePid !== process.pid && isPidAlive(run.activePid);
+  return !(ownedByOtherLiveProcess && fresh);
+}
+
+/** Marks one orphaned run interrupted (seats left running become failed). Returns the saved run. */
+export function markRunInterrupted(store: RunStore, run: ArenaRun): ArenaRun {
+  for (const round of run.rounds) {
+    for (const c of round.candidates) {
+      if (c.status === "running") {
+        c.status = "failed";
+        c.completedAt = new Date().toISOString();
+        c.error = "Interrupted: the server stopped while this seat was running. Re-run to retry it.";
+      }
+    }
+  }
+  run.status = "interrupted";
+  run.activePid = undefined;
+  store.saveRun(run);
+  return run;
+}
+
+/**
  * Called once at server start. A run left in a running state by a server
  * process that no longer exists can never finish on its own; mark it
  * "interrupted" so the pane stops its clock and the coordinator is told to
@@ -122,22 +163,8 @@ export function markInterruptedRuns(store: RunStore): string[] {
   for (const summary of store.listRuns(500)) {
     if (!RUNNING_STATUSES.has(summary.status)) continue;
     const run = store.loadRun(summary.id);
-    if (!run) continue;
-    if (typeof run.activePid === "number" && run.activePid !== process.pid && isPidAlive(run.activePid)) {
-      continue; // another live server process owns this run
-    }
-    for (const round of run.rounds) {
-      for (const c of round.candidates) {
-        if (c.status === "running") {
-          c.status = "failed";
-          c.completedAt = new Date().toISOString();
-          c.error = "Interrupted: the server stopped while this seat was running. Re-run to retry it.";
-        }
-      }
-    }
-    run.status = "interrupted";
-    run.activePid = undefined;
-    store.saveRun(run);
+    if (!run || !isRunOrphaned(run)) continue;
+    markRunInterrupted(store, run);
     interrupted.push(run.id);
   }
   return interrupted;
@@ -147,12 +174,30 @@ function countUsable(round: ArenaRound): number {
   return round.candidates.filter((c) => c.status === "completed" && c.response.trim().length > 0).length;
 }
 
-/** Status a run should settle into once a stage finishes, given what else is still running. */
-function settledStatus(run: ArenaRun, roundIdx: number, finished: StageName): ArenaRun["status"] {
-  if (finished !== "candidates" && isStageActive(run.id, roundIdx, "candidates")) return "running_candidates";
-  if (finished !== "judge" && isStageActive(run.id, roundIdx, "judge")) return "running_judge";
-  if (finished !== "reactions" && isStageActive(run.id, roundIdx, "reactions")) return "running_reactions";
+/**
+ * Reviews must see the final set of answers. Scoring while a seat is still racing would
+ * produce a verdict for a subset that nothing later invalidates.
+ */
+function assertSeatsSettled(run: ArenaRun, roundIdx: number, what: string): void {
   const round = run.rounds[roundIdx];
+  const racing =
+    isStageActive(run.id, roundIdx, "candidates") || (round?.candidates.some((c) => c.status === "running") ?? false);
+  if (racing) {
+    throw new Error(`Seats are still running for this round. Wait for them to settle (arena_wait_run) before running ${what}.`);
+  }
+}
+
+/** Status a run should settle into once a stage finishes, given what else is still running. */
+function settledStatus(run: ArenaRun, roundIdx: number, finished: StageName | "none"): ArenaRun["status"] {
+  // The run has one status but stages run per round: anything still executing in any
+  // round keeps the run in a running state (and keeps activePid set).
+  for (let r = 0; r < run.rounds.length; r++) {
+    const justFinished = (stage: StageName) => r === roundIdx && finished === stage;
+    if (!justFinished("candidates") && isStageActive(run.id, r, "candidates")) return "running_candidates";
+    if (!justFinished("judge") && isStageActive(run.id, r, "judge")) return "running_judge";
+    if (!justFinished("reactions") && isStageActive(run.id, r, "reactions")) return "running_reactions";
+  }
+  const round = run.rounds[run.rounds.length - 1] ?? run.rounds[roundIdx];
   if (!round) return "ready";
   if (round.candidates.some((c) => c.provider === "gemini-native" && c.status !== "completed")) {
     return "awaiting_native_gemini";
@@ -626,6 +671,12 @@ async function runApiCandidates(opts: {
       (opts.force === true || c.status !== "completed" || c.response.trim().length === 0)
   );
 
+  if (apiCandidates.length > 0 && (isStageActive(run.id, roundIdx, "reactions") || isStageActive(run.id, roundIdx, "judge"))) {
+    // Re-running a seat clears the reviews; doing that under a review in flight would
+    // let it write results for answers that no longer exist.
+    throw new Error("Peer reactions or the judge are running for this round. Wait for them to finish (arena_wait_run) before re-running seats.");
+  }
+
   if (apiCandidates.length === 0) {
     // Nothing left to run: every API seat already has an answer. Do not re-bill.
     if (RUNNING_STATUSES.has(run.status) || run.status === "interrupted" || run.status === "framing") {
@@ -651,8 +702,19 @@ async function runApiCandidates(opts: {
   const raceStartedIso = new Date().toISOString();
   run.status = "running_candidates";
   run.activePid = process.pid;
+  round.cancelledAt = undefined;
   if (!round.raceStartedAt || opts.force) round.raceStartedAt = raceStartedIso;
   for (const c of apiCandidates) {
+    // An earlier attempt at this seat (failed, cancelled, interrupted, or being forced)
+    // was still paid for: move its spend to the round's discarded total before resetting.
+    if (c.usage.estimatedCostUsd > 0 || c.usage.inputTokens > 0 || c.usage.outputTokens > 0) {
+      round.discardedStageUsage = addUsage(round.discardedStageUsage ?? zeroUsage(), c.usage);
+    }
+    c.usage = zeroUsage();
+    c.toolTrace = [];
+    c.turnMetrics = undefined;
+    c.durationMs = 0;
+    c.cutOffBy = undefined;
     c.status = "running";
     c.startedAt = raceStartedIso;
     c.completedAt = undefined;
@@ -676,17 +738,26 @@ async function runApiCandidates(opts: {
     apiCandidates.map((c) => [c.label, new AbortController()])
   );
   const unsettled = new Set(apiCandidates.map((c) => c.label));
+  const runningLabels = new Set(apiCandidates.map((c) => c.label));
+  // Answers already in hand before this stage (kept seats, a submitted native seat).
+  let usableAnswers = round.candidates.filter(
+    (c) => !runningLabels.has(c.label) && c.status === "completed" && c.response.trim().length > 0
+  ).length;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
-  const onSeatSettled = (label: string) => {
+  const onSeatSettled = (label: string, usable: boolean) => {
     unsettled.delete(label);
-    if (graceMs > 0 && apiCandidates.length >= 3 && unsettled.size === 1 && graceTimer === undefined) {
+    if (usable) usableAnswers++;
+    // Only give up on the last seat when there is already something to compare:
+    // if the others failed, the one still working is the run's best hope.
+    if (graceMs > 0 && unsettled.size === 1 && usableAnswers >= 2 && graceTimer === undefined) {
       const [last] = unsettled;
       graceTimer = setTimeout(() => stragglerAborts.get(last)?.abort(new Error("straggler grace elapsed")), graceMs);
     }
     if (unsettled.size === 0 && graceTimer !== undefined) clearTimeout(graceTimer);
   };
 
-  await Promise.all(
+  try {
+  await Promise.allSettled(
     apiCandidates.map(async (candidate) => {
       const started = Date.now();
       const deadlineSignal = AbortSignal.timeout(seatDeadlineMs);
@@ -757,6 +828,13 @@ async function runApiCandidates(opts: {
           res.finishReason === "length" || res.partial === true || isTruncatedStopReason(res.stopReason)
             ? true
             : undefined;
+        candidate.cutOffBy = !candidate.truncated
+          ? undefined
+          : res.partial && stragglerSignal.aborted
+          ? "straggler"
+          : res.partial && deadlineSignal.aborted
+          ? "deadline"
+          : "output_limit";
         candidate.completedAt = new Date().toISOString();
         candidate.status = "completed";
         candidate.error = undefined;
@@ -787,14 +865,14 @@ async function runApiCandidates(opts: {
         if (cancelSignal.aborted) {
           candidate.error = "Cancelled.";
         } else if (stragglerSignal.aborted) {
-          candidate.error = `Stopped: still running ${Math.round(graceMs / 1000)}s after every other seat had finished (stragglerGraceSeconds).`;
+          candidate.error = `Stopped: still running ${Math.round(graceMs / 1000)}s after the other seats had answered (stragglerGraceSeconds).`;
         } else if (deadlineSignal.aborted) {
           candidate.error = `Timed out: no answer within the ${Math.round(seatDeadlineMs / 60_000)}-minute seat deadline.`;
         } else {
           candidate.error = err instanceof Error ? err.message : String(err);
         }
       }
-      onSeatSettled(candidate.label);
+      onSeatSettled(candidate.label, candidate.status === "completed");
       // Reload latest run from disk before saving so concurrent updates & onTurnProgress usage are never clobbered
       const latestRun = opts.store.loadRun(opts.runId) ?? run;
       const latestRound = latestRun.rounds[roundIdx];
@@ -824,9 +902,24 @@ async function runApiCandidates(opts: {
     })
   );
 
+  } finally {
+    if (graceTimer !== undefined) clearTimeout(graceTimer);
+  }
+
+  // Always leave the run in a settled state, whatever happened above: a seat that
+  // is still marked running here hit an unexpected error after its model call.
   const finalRun = opts.store.loadRun(opts.runId) ?? run;
+  const finalRound = finalRun.rounds[roundIdx];
+  for (const c of finalRound?.candidates ?? []) {
+    if (runningLabels.has(c.label) && c.status === "running") {
+      c.status = "failed";
+      c.completedAt = new Date().toISOString();
+      c.error = c.error ?? "Internal error while saving this seat's result. Re-run to retry it.";
+    }
+  }
+  if (finalRound && cancelSignal.aborted) finalRound.cancelledAt = new Date().toISOString();
   finalRun.status = settledStatus(finalRun, roundIdx, "candidates");
-  finalRun.activePid = undefined;
+  if (!RUNNING_STATUSES.has(finalRun.status)) finalRun.activePid = undefined;
   opts.store.saveRun(finalRun);
   return finalRun;
 }
@@ -875,7 +968,7 @@ export function submitNativeCandidate(opts: {
   seat.artifacts = listCandidateArtifacts(seat.outputDir);
 
   const anyStillRunning = round.candidates.some((c) => c.status === "running");
-  if (!anyStillRunning) run.status = "ready";
+  if (!anyStillRunning) run.status = settledStatus(run, roundIdx, "none");
   opts.store.saveRun(run);
   return run;
 }
@@ -993,6 +1086,7 @@ async function runPeerReactions(opts: {
   const round = run.rounds[roundIdx];
   if (!round) throw new Error(`Round ${roundIdx} not found`);
 
+  assertSeatsSettled(run, roundIdx, "peer reactions");
   const completed = round.candidates.filter((c) => c.status === "completed" && c.response.trim().length > 0);
   if (completed.length < 2) {
     throw new Error("Need at least 2 completed candidates to run peer reactions.");
@@ -1000,6 +1094,7 @@ async function runPeerReactions(opts: {
 
   run.status = "running_reactions";
   run.activePid = process.pid;
+  round.cancelledAt = undefined;
   opts.store.saveRun(run);
 
   const nonce = makeBlockNonce();
@@ -1144,6 +1239,7 @@ Rules:
   latestRound.reactionUsage = addUsage(latestRound.reactionUsage, reactionUsage);
   latestRound.reactionDurationMs = Date.now() - started;
   latestRound.reactionErrors = Object.keys(reactionErrors).length > 0 ? reactionErrors : undefined;
+  if (cancelSignal.aborted) latestRound.cancelledAt = new Date().toISOString();
   latestRun.status = settledStatus(latestRun, roundIdx, "reactions");
   if (!RUNNING_STATUSES.has(latestRun.status)) latestRun.activePid = undefined;
   opts.store.saveRun(latestRun);
@@ -1366,6 +1462,7 @@ async function runCrossJudge(opts: {
   const round = run.rounds[roundIdx];
   if (!round) throw new Error(`Round ${roundIdx} not found`);
 
+  assertSeatsSettled(run, roundIdx, "the judge");
   const completed = round.candidates.filter((c) => c.status === "completed" && c.response.trim().length > 0);
   if (completed.length < 2) {
     throw new Error("Need at least 2 completed candidates to run the cross-judge.");
@@ -1379,6 +1476,7 @@ async function runCrossJudge(opts: {
 
   run.status = "running_judge";
   run.activePid = process.pid;
+  round.cancelledAt = undefined;
   opts.store.saveRun(run);
 
   const rubricBlock = run.rubric
@@ -1548,6 +1646,7 @@ Return STRICT JSON ONLY with this exact shape:
           : err instanceof Error
           ? err.message
           : String(err);
+        if (cancelSignal.aborted) latestRound.cancelledAt = new Date().toISOString();
         // Failed attempts were still billed.
         if (totalUsage.estimatedCostUsd > 0 || totalUsage.inputTokens > 0) {
           latestRound.discardedStageUsage = addUsage(latestRound.discardedStageUsage ?? zeroUsage(), totalUsage);
@@ -1573,6 +1672,9 @@ export function appendArenaRound(opts: {
   if (!run) throw new Error(`Run not found: ${opts.runId}`);
   const prev = run.rounds[run.rounds.length - 1];
   if (!prev) throw new Error("Run has no initial round.");
+  if (isRunBusy(run.id)) {
+    throw new Error("A stage is still running for this run. Wait for it to finish (arena_wait_run) or cancel it before starting another round.");
+  }
 
   const unknownClaimIds: string[] = [];
   const claimSnippets: SteeringSnippet[] = [];

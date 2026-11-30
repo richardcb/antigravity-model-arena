@@ -11,10 +11,13 @@ const execFileAsync = promisify(execFile);
  * model-written Python (`run_python`) and the document extractors.
  *
  * Threat model: a model that has been prompt-injected by a document in the
- * user's workspace. The sandbox must stop it from reading anything outside the
- * workspace and its own output directory (API keys, the hidden rubric, other
- * seats' drafts, the rest of the home directory), from reaching the network,
- * from writing outside its output directory, and from leaving processes behind.
+ * user's workspace. The sandbox must stop it from reading the user's data
+ * outside the workspace and its own output directory (API keys, the hidden
+ * rubric, other seats' drafts, home directories, mounted volumes, temp files),
+ * from reaching the network, from writing outside its output directory, and
+ * from leaving processes behind. On macOS the read policy is a denylist of
+ * user-data locations: system locations (/usr, /System, /Library, /opt, /etc)
+ * stay readable because the interpreter needs them.
  *
  * macOS uses Seatbelt (`/usr/bin/sandbox-exec`), Linux uses bubblewrap.
  * Anything else has no OS sandbox, and `run_python` refuses to run there
@@ -80,6 +83,16 @@ export function isProtectedPath(absolutePath: string): boolean {
   return uniqueReal(policy.protectedReadPaths).some((prot) => isWithin(prot, real));
 }
 
+/**
+ * A cheap matcher for directory walks: resolves the protected directories once
+ * and then tests already-resolved paths by prefix.
+ */
+export function makeProtectedPathMatcher(): (realPath: string) => boolean {
+  const roots = uniqueReal(policy.protectedReadPaths);
+  if (roots.length === 0) return () => false;
+  return (realPath: string) => roots.some((prot) => isWithin(prot, realPath));
+}
+
 export type SandboxKind = "seatbelt" | "bwrap" | "none";
 
 export interface SandboxDetection {
@@ -107,14 +120,47 @@ export function detectSandbox(): SandboxDetection {
       : { kind: "none", reason: "/usr/bin/sandbox-exec is missing" };
   } else if (process.platform === "linux") {
     const bwrap = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"].find((p) => fs.existsSync(p));
-    result = bwrap
-      ? { kind: "bwrap", launcher: bwrap }
-      : { kind: "none", reason: "bubblewrap (bwrap) is not installed" };
+    if (!bwrap) {
+      result = { kind: "none", reason: "bubblewrap (bwrap) is not installed" };
+    } else {
+      // Being installed is not enough: inside containers, or where unprivileged user
+      // namespaces are restricted, bwrap cannot create a sandbox at all.
+      const probeError = probeBwrap(bwrap);
+      result = probeError
+        ? { kind: "none", reason: `bubblewrap is installed but cannot create a sandbox here (${probeError})` }
+        : { kind: "bwrap", launcher: bwrap };
+    }
   } else {
     result = { kind: "none", reason: `no OS sandbox is available on ${process.platform}` };
   }
   cachedDetection = result;
   return result;
+}
+
+function probeBwrap(bwrap: string): string | null {
+  try {
+    execFileSync(
+      bwrap,
+      ["--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/sh", "-c", ":"],
+      { timeout: 10_000, stdio: ["ignore", "ignore", "pipe"] }
+    );
+    return null;
+  } catch (err) {
+    const stderr = (err as { stderr?: Buffer | string }).stderr;
+    const detail = stderr ? String(stderr).trim().split("\n").pop() : err instanceof Error ? err.message : String(err);
+    return (detail || "unknown error").slice(0, 200);
+  }
+}
+
+/** Environment variables Windows programs need to start; empty elsewhere. */
+export function platformBaseEnv(): Record<string, string> {
+  if (process.platform !== "win32") return {};
+  const out: Record<string, string> = {};
+  for (const name of ["SYSTEMROOT", "WINDIR", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "PATHEXT", "COMSPEC"]) {
+    const value = process.env[name];
+    if (value) out[name] = value;
+  }
+  return out;
 }
 
 export class SandboxUnavailableError extends Error {
@@ -167,26 +213,26 @@ print(json.dumps({
 }))`;
 
 let cachedRuntime: PythonRuntime | null | undefined;
+let lastFailedProbeAt = 0;
+const FAILED_PROBE_RETRY_MS = 60_000;
 
-/**
- * Resolves the Python interpreter once per server process. The probe runs our
- * own fixed code with `-I` (isolated: ignores the working directory, PYTHON*
- * variables and user site), so it is safe to run outside the sandbox.
- */
-export function getPythonRuntime(): PythonRuntime | null {
-  if (cachedRuntime !== undefined) return cachedRuntime;
+function probePython(command: string): PythonRuntime | null {
   try {
-    const stdout = execFileSync("python3", ["-I", "-c", PYTHON_PROBE], {
+    const stdout = execFileSync(command, ["-I", "-c", PYTHON_PROBE], {
       encoding: "utf8",
       timeout: 15_000,
       cwd: os.tmpdir(),
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin:/opt/homebrew/bin", HOME: os.homedir() },
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin:/opt/homebrew/bin",
+        HOME: os.homedir(),
+        ...platformBaseEnv(),
+      },
       stdio: ["ignore", "pipe", "ignore"],
     });
     const parsed = JSON.parse(stdout.trim().split("\n").pop() ?? "{}") as Partial<PythonRuntime>;
-    if (!parsed.executable) throw new Error("python probe returned no executable");
+    if (!parsed.executable) return null;
     const userSite = parsed.userSite && fs.existsSync(parsed.userSite) ? parsed.userSite : null;
-    cachedRuntime = {
+    return {
       executable: parsed.executable,
       realExecutable: parsed.realExecutable ?? parsed.executable,
       prefixes: (parsed.prefixes ?? []).filter(Boolean),
@@ -195,14 +241,42 @@ export function getPythonRuntime(): PythonRuntime | null {
       version: parsed.version ?? "unknown",
     };
   } catch {
-    cachedRuntime = null;
+    return null;
   }
+}
+
+/**
+ * Resolves the Python interpreter. The probe runs our own fixed code with `-I`
+ * (isolated: ignores the working directory, PYTHON* variables and user site),
+ * so it is safe to run outside the sandbox.
+ *
+ * The result is cached, but revalidated cheaply on every call: if the
+ * interpreter was upgraded or removed while the server was running (its real
+ * path changed), the sandbox rules built from the old paths would deny the new
+ * binary, so the probe runs again. A failed probe is retried after a minute
+ * rather than remembered for the life of the process.
+ */
+export function getPythonRuntime(): PythonRuntime | null {
+  if (cachedRuntime) {
+    if (realOrNull(cachedRuntime.executable) === cachedRuntime.realExecutable) return cachedRuntime;
+    cachedRuntime = undefined;
+  }
+  if (cachedRuntime === null && Date.now() - lastFailedProbeAt < FAILED_PROBE_RETRY_MS) return null;
+  const commands = process.platform === "win32" ? ["python3", "python"] : ["python3"];
+  let found: PythonRuntime | null = null;
+  for (const command of commands) {
+    found = probePython(command);
+    if (found) break;
+  }
+  cachedRuntime = found;
+  if (!found) lastFailedProbeAt = Date.now();
   return cachedRuntime;
 }
 
 /** Test hook: forget the cached interpreter probe. */
 export function resetPythonRuntimeCacheForTests(): void {
   cachedRuntime = undefined;
+  lastFailedProbeAt = 0;
 }
 
 export interface SandboxSpec {
@@ -271,7 +345,20 @@ function pythonExecEntries(runtime: PythonRuntime | null): { literals: string[];
 export function buildSeatbeltProfile(spec: SandboxSpec, runtime: PythonRuntime | null): string {
   const home = realOrNull(os.homedir());
   const tmp = realOrNull(os.tmpdir());
-  const deniedReadRoots = uniqueReal(["/Users", "/Volumes", "/private/tmp", "/private/var/folders", home, tmp]);
+  const deniedReadRoots = uniqueReal([
+    "/Users",
+    "/Volumes",
+    "/private/tmp",
+    "/private/var/folders",
+    home,
+    tmp,
+    // Service data and config that Homebrew and apps keep outside home directories.
+    "/opt/homebrew/var",
+    "/opt/homebrew/etc",
+    "/usr/local/var",
+    "/usr/local/etc",
+    "/Library/Application Support",
+  ]);
   const exec = pythonExecEntries(runtime);
   const execLiterals = Array.from(new Set([...exec.literals, ...(spec.execFiles ?? []), ...uniqueReal(spec.execFiles ?? [])]));
   const readSubpaths = Array.from(new Set([...uniqueReal(spec.readPaths), ...pythonReadPaths(runtime)]));
@@ -336,6 +423,16 @@ export function buildBwrapArgs(spec: SandboxSpec, runtime: PythonRuntime | null,
   args.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp");
   const readSubpaths = Array.from(new Set([...pythonReadPaths(runtime), ...uniqueReal(spec.readPaths)]));
   for (const p of readSubpaths) args.push("--ro-bind-try", p, p);
+  // The interpreter is launched by the path Python reported (so virtualenvs keep
+  // working), which may run through symlinks. Only resolved paths are mounted
+  // above, so also mount each one at its unresolved location.
+  if (runtime) {
+    for (const original of [runtime.executable, ...runtime.prefixes, ...runtime.sysPath, runtime.userSite]) {
+      if (!original) continue;
+      const real = realOrNull(original);
+      if (real && real !== path.resolve(original)) args.push("--ro-bind-try", real, path.resolve(original));
+    }
+  }
   for (const p of uniqueReal(spec.readFiles ?? [])) args.push("--ro-bind-try", p, p);
   for (const p of spec.execFiles ?? []) {
     const real = realOrNull(p);

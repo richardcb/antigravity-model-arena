@@ -630,3 +630,117 @@ test("cancelling during the pipeline stops it before any review call is made", a
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("a seat whose output folder cannot be listed still completes and the run settles", { skip: process.platform === "win32" }, async () => {
+  const dataDir = mkTmp("trust-unlistable-");
+  const store = new RunStore(dataDir);
+  const run = await makeTwoSeatRun(dataDir, store);
+  const locked: string[] = [];
+  for (const c of run.rounds[0].candidates) {
+    const d = path.join(c.outputDir, "charts");
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, "a.png"), "x");
+    fs.chmodSync(d, 0o000);
+    locked.push(d);
+  }
+  const mock = installFetch({ anthropic: () => anthropicText("Use Postgres."), openai: () => openaiText("Use CockroachDB.") });
+  try {
+    const updated = await executeApiCandidates({ dataDir, store, runId: run.id });
+    assert.deepEqual(updated.rounds[0].candidates.map((c) => c.status), ["completed", "completed"]);
+    assert.equal(updated.status, "ready");
+    assert.equal(updated.activePid, undefined);
+  } finally {
+    for (const d of locked) fs.chmodSync(d, 0o755);
+    mock.restore();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("retrying a seat keeps the cost of its earlier attempt in the run total", async () => {
+  const dataDir = mkTmp("trust-retry-spend-");
+  const store = new RunStore(dataDir);
+  const run = await makeTwoSeatRun(dataDir, store);
+  let openaiAttempt = 0;
+  const mock = installFetch({
+    anthropic: () => anthropicText("Use Postgres."),
+    // First attempt: billed but empty. Second attempt: a real answer.
+    openai: () => openaiText(++openaiAttempt === 1 ? "" : "Use CockroachDB."),
+  });
+  try {
+    const first = await executeApiCandidates({ dataDir, store, runId: run.id });
+    const failed = first.rounds[0].candidates.find((c) => c.provider === "openai")!;
+    assert.equal(failed.status, "failed");
+    const attemptCost = failed.usage.estimatedCostUsd;
+    assert.ok(attemptCost > 0);
+    const totalAfterFirst = first.totalEstimatedCostUsd;
+
+    const second = await executeApiCandidates({ dataDir, store, runId: run.id });
+    const retried = second.rounds[0].candidates.find((c) => c.provider === "openai")!;
+    assert.equal(retried.status, "completed");
+    assert.equal(mock.calls.openai, 2);
+    assert.equal(mock.calls.anthropic, 1, "the finished seat was not re-run");
+    assert.ok(
+      Math.abs(second.totalEstimatedCostUsd - (totalAfterFirst + retried.usage.estimatedCostUsd)) < 1e-9,
+      `total ${second.totalEstimatedCostUsd} should be first total ${totalAfterFirst} plus the retry ${retried.usage.estimatedCostUsd}`
+    );
+    assert.ok(Math.abs((second.rounds[0].discardedStageUsage?.estimatedCostUsd ?? 0) - attemptCost) < 1e-9);
+  } finally {
+    mock.restore();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("the straggler grace period never stops the only seat still able to answer", async () => {
+  const dataDir = mkTmp("trust-straggler-failed-");
+  const store = new RunStore(dataDir);
+  saveApiKeys(dataDir, { anthropic: "sk-ant-mock", openai: "sk-oai-mock", xai: "sk-xai-mock" });
+  saveConfig(dataDir, { ...loadConfig(dataDir), stragglerGraceSeconds: 1 });
+  const { run } = await createArenaRun({
+    dataDir,
+    store,
+    title: "Straggler with failures",
+    task: "Recommend a database.",
+    rubric: [{ name: "A", description: "a" }, { name: "B", description: "b" }],
+    providers: ["anthropic", "openai", "xai"],
+    includeNativeGemini: false,
+    runReactions: false,
+  });
+  const orig = globalThis.fetch;
+  globalThis.fetch = ((url: string | URL | Request) => {
+    const href = String(url);
+    // Two seats fail at once with an auth error; the third takes 2.5s and then answers.
+    if (href.includes("api.x.ai")) {
+      return new Promise<Response>((resolve) =>
+        setTimeout(
+          () => resolve(jsonResponse({ choices: [{ message: { content: "Use Postgres." }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5 } })),
+          2_500
+        )
+      );
+    }
+    return Promise.resolve(new Response(JSON.stringify({ error: { message: "bad key" } }), { status: 401, headers: { "Content-Type": "application/json" } }));
+  }) as typeof fetch;
+  try {
+    const updated = await executeApiCandidates({ dataDir, store, runId: run.id });
+    const xai = updated.rounds[0].candidates.find((c) => c.provider === "xai")!;
+    assert.equal(xai.status, "completed", xai.error);
+    assert.equal(xai.response, "Use Postgres.");
+  } finally {
+    globalThis.fetch = orig;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("reviews refuse to start while a seat is still running, and seats refuse to re-run under a review", async () => {
+  const dataDir = mkTmp("trust-overlap-");
+  const store = new RunStore(dataDir);
+  const run = await makeTwoSeatRun(dataDir, store);
+  completeSeats(store, run);
+  run.rounds[0].candidates[1].status = "running";
+  store.saveRun(run);
+  try {
+    await assert.rejects(() => executeCrossJudge({ dataDir, store, runId: run.id }), /Seats are still running/);
+    await assert.rejects(() => executePeerReactions({ dataDir, store, runId: run.id }), /Seats are still running/);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

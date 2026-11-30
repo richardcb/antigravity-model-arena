@@ -17,6 +17,7 @@ import {
 import {
   executeCandidateTool,
   extractReadableFile,
+  listCandidateArtifacts,
   packGroundingFiles,
   writeFileExclusive,
 } from "../server/workspace-tools.js";
@@ -462,5 +463,60 @@ test("bubblewrap arguments use an allowlisted filesystem with no network", () =>
     assert.ok(wsBind > 0 && dataHide > wsBind && outBind > dataHide);
   } finally {
     fs.rmSync(layout.root, { recursive: true, force: true });
+  }
+});
+
+test("file tools hide the protected data directory even when the workspace contains it", async () => {
+  // Worst case from review: the workspace is a parent of the plugin data dir (e.g. the home directory).
+  const layout = makeLayout();
+  try {
+    const call = (toolName: string, args: Record<string, unknown>) =>
+      executeCandidateTool({ toolName, args, workspacePath: layout.root, outputDir: layout.outputDir, pythonTimeoutMs: 10_000 });
+
+    const rubric = await call("read_file", { path: "data/runs/run-1/run.json" });
+    assert.equal(rubric.ok, false);
+    assert.match(rubric.output, /Path is not available/);
+    const env = await call("read_file", { path: "data/.env" });
+    assert.equal(env.ok, false);
+    const peer = await call("read_file", { path: "data/runs/run-1/candidates/candidate-b/response.md" });
+    assert.equal(peer.ok, false);
+
+    const listed = await call("list_files", { max_depth: 5 });
+    assert.match(listed.output, /workspace\/data\.csv/);
+    assert.doesNotMatch(listed.output, /run\.json|candidate-b|\.env/);
+    assert.equal((await call("list_files", { subpath: "data/runs", max_depth: 5 })).output, "(empty directory)");
+
+    for (const query of ["CANARY_HIDDEN_RUBRIC", "CANARY_PEER_DRAFT", "CANARY_DOTENV"]) {
+      const found = await call("search_files", { query });
+      assert.match(found.output, /No matches found/, query);
+    }
+    const inspected = await call("inspect_workspace", {});
+    // (outside/secret.txt is an ordinary file of this workspace, so its canary may appear.)
+    assert.doesNotMatch(inspected.output, /CANARY_HIDDEN_RUBRIC|CANARY_PEER_DRAFT|CANARY_DOTENV|run\.json|candidate-b/);
+
+    // Ordinary workspace files are unaffected.
+    const ok = await call("read_file", { path: "workspace/data.csv" });
+    assert.equal(ok.ok, true);
+  } finally {
+    fs.rmSync(layout.root, { recursive: true, force: true });
+  }
+});
+
+test("listCandidateArtifacts never throws on an unreadable or missing directory", { skip: process.platform === "win32" }, () => {
+  const dir = mkTmp("sbx-artifacts-");
+  try {
+    fs.writeFileSync(path.join(dir, "report.md"), "x");
+    const locked = path.join(dir, "charts");
+    fs.mkdirSync(locked);
+    fs.writeFileSync(path.join(locked, "a.png"), "x");
+    fs.chmodSync(locked, 0o000);
+    try {
+      assert.deepEqual(listCandidateArtifacts(dir).map((a) => a.filename), ["report.md"]);
+    } finally {
+      fs.chmodSync(locked, 0o755);
+    }
+    assert.deepEqual(listCandidateArtifacts(path.join(dir, "does-not-exist")), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
