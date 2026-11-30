@@ -445,7 +445,13 @@ export async function createArenaRun(opts: {
   includeNativeGemini?: boolean;
   runReactions?: boolean;
   judgeProvider?: ApiProviderId;
-}): Promise<{ run: ArenaRun; packedGrounding: string; nativeGeminiSeat: CandidateResult | null }> {
+}): Promise<{
+  run: ArenaRun;
+  packedGrounding: string;
+  nativeGeminiSeat: CandidateResult | null;
+  /** Providers that were requested or enabled but have no API key, so got no seat. */
+  skippedProviders: ApiProviderId[];
+}> {
   const cfg = loadConfig(opts.dataDir);
   const mode = opts.mode ?? cfg.defaultMode;
   const workspacePath = opts.workspacePath ? path.resolve(opts.workspacePath) : null;
@@ -454,15 +460,24 @@ export async function createArenaRun(opts: {
   const defaultApiProviders = hasGeminiApiKey
     ? (["anthropic", "openai", "xai", "gemini"] as ApiProviderId[])
     : (["anthropic", "openai", "xai"] as ApiProviderId[]);
-  const activeApiProviders = opts.providers
+  const requestedApiProviders = opts.providers
     ? opts.providers
     : defaultApiProviders.filter((p) => cfg.providers[p].enabled);
+  // A seat without a key can only fail: leave it out and tell the caller instead.
+  const skippedProviders = requestedApiProviders.filter((p) => getApiKey(opts.dataDir, p).key === null);
+  const activeApiProviders = requestedApiProviders.filter((p) => !skippedProviders.includes(p));
 
   // If Gemini API key is active in the roster, don't duplicate it with a native Antigravity subagent
   const includeNativeGemini =
     activeApiProviders.includes("gemini")
       ? false
       : (opts.includeNativeGemini ?? cfg.includeNativeGemini);
+
+  if (activeApiProviders.length === 0 && !includeNativeGemini) {
+    throw new Error(
+      "No provider has an API key configured. Add keys in the Keys & Models tab of the Model Arena side pane (or run /arena-setup)."
+    );
+  }
 
   // Pick a cross-vendor judge (never Gemini since Antigravity coordinator is Gemini)
   const preferredJudge = opts.judgeProvider ?? cfg.defaultJudgeProvider;
@@ -548,7 +563,7 @@ export async function createArenaRun(opts: {
   }
 
   const nativeGeminiSeat = candidates.find((c) => c.provider === "gemini-native") ?? null;
-  return { run, packedGrounding: packedText, nativeGeminiSeat };
+  return { run, packedGrounding: packedText, nativeGeminiSeat, skippedProviders };
 }
 
 export function loadSavedGrounding(store: RunStore, runId: string): string {
@@ -723,6 +738,19 @@ async function runApiCandidates(opts: {
         candidate.status = "failed";
         candidate.durationMs = Date.now() - started;
         candidate.completedAt = new Date().toISOString();
+        // Providers attach what was spent before the failure (see ProviderRunError).
+        const partial = err as {
+          partialUsage?: CandidateResult["usage"];
+          partialModelUsed?: string;
+          partialToolTrace?: CandidateResult["toolTrace"];
+          partialTurnMetrics?: CandidateResult["turnMetrics"];
+        } | null;
+        if (partial?.partialUsage && partial.partialUsage.estimatedCostUsd >= lastUsage.estimatedCostUsd) {
+          lastUsage = partial.partialUsage;
+        }
+        if (partial?.partialModelUsed) candidate.model = partial.partialModelUsed;
+        if (partial?.partialToolTrace?.length) candidate.toolTrace = partial.partialToolTrace;
+        if (partial?.partialTurnMetrics?.length) candidate.turnMetrics = partial.partialTurnMetrics;
         candidate.usage = lastUsage;
         if (cancelSignal.aborted) {
           candidate.error = "Cancelled.";
@@ -745,6 +773,8 @@ async function runApiCandidates(opts: {
           // Keep whatever was spent before the failure so the ledger does not show $0.
           if (candidate.usage.estimatedCostUsd > slot.usage.estimatedCostUsd) slot.usage = candidate.usage;
           if (candidate.stopReason) slot.stopReason = candidate.stopReason;
+          if (candidate.toolTrace.length > slot.toolTrace.length) slot.toolTrace = candidate.toolTrace;
+          if ((candidate.turnMetrics?.length ?? 0) > (slot.turnMetrics?.length ?? 0)) slot.turnMetrics = candidate.turnMetrics;
           slot.artifacts = listCandidateArtifacts(slot.outputDir);
         } else {
           const existingMaxOrder = latestRound.candidates.reduce(

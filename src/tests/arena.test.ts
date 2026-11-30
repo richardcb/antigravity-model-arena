@@ -128,6 +128,8 @@ test("createArenaRun blinds seats and accepts native Gemini candidate + reaction
   const dataDir = mkTmp("arena-data-");
   const store = new RunStore(dataDir);
   try {
+    // Seats are only created for providers that have a key.
+    saveApiKeys(dataDir, { anthropic: "sk-ant-mock", openai: "sk-oai-mock" });
     const { run, nativeGeminiSeat } = await createArenaRun({
       dataDir,
       store,
@@ -310,6 +312,7 @@ test("v1.0 defaults: maxToolTurns=4, 24576 maxTokens, grounded+tools guidance, 1
     assert.equal(PEER_REACTION_SLICE_LIMIT, 16_000);
     assert.equal(JUDGE_CANDIDATE_SLICE_LIMIT, 24_000);
     assert.equal(JUDGE_REASONING_EFFORT, "medium");
+    saveApiKeys(dataDir, { anthropic: "sk-ant-mock", openai: "sk-oai-mock" });
 
     saveApiKeys(dataDir, { anthropic: "sk-ant-mock-key" });
 
