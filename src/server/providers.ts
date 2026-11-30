@@ -2259,12 +2259,23 @@ async function runOpenAiResponses(
   };
 }
 
+/**
+ * xAI Chat Completions (/v1/chat/completions). OpenAI goes through the
+ * Responses API (runOpenAiResponses), so this loop is xAI-only: its usage
+ * accounting adds completion_tokens_details.reasoning_tokens to
+ * completion_tokens because xAI reports reasoning tokens outside
+ * completion_tokens (OpenAI counts them inside, so routing OpenAI here would
+ * double-count).
+ */
 async function runOpenAiCompatible(
   req: CompletionRequest,
   apiKey: string,
   model: string,
   tracker: RunTracker = newRunTracker(model)
 ): Promise<CompletionResult> {
+  if (req.provider !== "xai") {
+    throw new Error(`runOpenAiCompatible is xAI-only; ${req.provider} has its own client.`);
+  }
   const started = Date.now();
   const maxTokens = req.maxTokens ?? 4096;
   const maxTurns = req.toolsEnabled ? (req.maxToolTurns ?? DEFAULT_MAX_TOOL_TURNS) : 1;
@@ -2285,8 +2296,6 @@ async function runOpenAiCompatible(
   let hasSuccessfulPython = false;
   let effectiveMaxTurns = maxTurns;
   let recoveryGranted = false;
-  const isReasoningOpenAi =
-    req.provider === "openai" && /^(o1|o3|o4|gpt-5|gpt-6)/i.test(model);
 
   for (let turn = 1; turn <= effectiveMaxTurns; turn++) {
     const turnStarted = Date.now();
@@ -2295,19 +2304,11 @@ async function runOpenAiCompatible(
     const body: Record<string, unknown> = {
       model,
       messages,
+      max_tokens: maxTokens,
     };
-    if (req.provider === "openai") {
-      body.max_completion_tokens = maxTokens;
-      if (effort !== "none" && isReasoningOpenAi) {
-        body.reasoning_effort = effort;
-      }
-    } else {
-      body.max_tokens = maxTokens;
-      if (effort !== "none") {
-        body.reasoning_effort = effort;
-      }
-    }
-    if (typeof req.temperature === "number" && !isReasoningOpenAi && effort === "none") {
+    if (effort !== "none") {
+      body.reasoning_effort = effort;
+    } else if (typeof req.temperature === "number") {
       body.temperature = req.temperature;
     }
     if (req.jsonMode && !req.toolsEnabled) {

@@ -816,3 +816,49 @@ test("anthropic effort none: least thinking each model allows, and no temperatur
     env.cleanup();
   }
 });
+
+test("xAI chat completions: xAI-only request shape; reasoning tokens added once", async () => {
+  const env = withEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return json({
+        choices: [{ finish_reason: "stop", message: { content: "ok" } }],
+        usage: { prompt_tokens: 10, completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 5 } },
+      });
+    }) as typeof fetch;
+    const res = await runProviderCompletion({
+      dataDir: env.dataDir,
+      provider: "xai",
+      model: "grok-4.7",
+      effort: "medium",
+      maxTokens: 1000,
+      systemPrompt: "sys",
+      userPrompt: "hi",
+      toolsEnabled: false,
+    });
+    assert.equal(bodies[0].max_tokens, 1000);
+    assert.equal(bodies[0].reasoning_effort, "medium");
+    assert.equal(bodies[0].max_completion_tokens, undefined);
+    assert.equal(res.usage.outputTokens, 25);
+    assert.equal(res.turnMetrics[0].reasoningTokens, 5);
+
+    await runProviderCompletion({
+      dataDir: env.dataDir,
+      provider: "xai",
+      model: "grok-4.20-0309-non-reasoning",
+      effort: "none",
+      temperature: 0.3,
+      systemPrompt: "sys",
+      userPrompt: "hi",
+      jsonMode: true,
+    });
+    assert.equal(bodies[1].reasoning_effort, undefined);
+    assert.equal(bodies[1].temperature, 0.3);
+  } finally {
+    globalThis.fetch = origFetch;
+    env.cleanup();
+  }
+});
