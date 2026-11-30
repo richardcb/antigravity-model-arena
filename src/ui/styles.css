@@ -1710,3 +1710,36 @@ button.sm.danger {
 button.sm.danger:hover {
   background: color-mix(in srgb, var(--danger, #f87171) 14%, transparent);
 }
+
+/* Narrow panes: the seat name must stay readable; chips and the score wrap below it instead of covering it. */
+.seat-top .row {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.seat-top .row-left {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  min-width: 0;
+}
+.seat-top .seat-title {
+  flex-shrink: 0;
+  overflow: visible;
+}
+
+/* Top bar: when a run is live there are up to three actions; let them drop to a second line on narrow panes. */
+.topbar-row {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.brand {
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
+.topbar-actions {
+  margin-left: auto;
+}
+
+.paraphrase-note {
+  color: var(--warn, #fbbf24);
+  margin: 2px 0 4px;
+}

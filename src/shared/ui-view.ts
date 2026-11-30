@@ -455,6 +455,7 @@ function normRound(v: unknown, idx: number): ArenaRound {
         strongestReaction: toText(o.strongestReaction) as ReactionType,
         originatorLabel: toText(o.originatorLabel),
         quote: toText(o.quote),
+        ...(o.quoteVerbatim === false ? { quoteVerbatim: false as const } : {}),
         reactions: arr(o.reactions).map((rx) => {
           const q = obj(rx);
           return { fromLabel: toText(q.fromLabel), type: toText(q.type) as ReactionType, comment: toText(q.comment) };
@@ -465,6 +466,7 @@ function normRound(v: unknown, idx: number): ArenaRound {
     reactionUsage: normUsage(r.reactionUsage),
     reactionDurationMs: optNum(r.reactionDurationMs),
     reactionErrors: Object.keys(reactionErrors).length ? reactionErrors : undefined,
+    ...(typeof r.judgeError === "string" && r.judgeError ? { judgeError: r.judgeError } : {}),
   };
 }
 
@@ -1117,7 +1119,7 @@ function noKeyWarningHtml(
   if (p === "gemini" && draft.includeNativeGemini) {
     return `<div class="tiny" style="color:var(--fg-2)">No key: this seat will use Antigravity's built-in Gemini instead.</div>`;
   }
-  return `<div class="tiny no-key-warning" role="note">Enabled but no key: this seat will fail. Paste a key or switch it off.</div>`;
+  return `<div class="tiny no-key-warning" role="note">Enabled but no key: this lab is left out of runs until you paste a key.</div>`;
 }
 
 // ── Trimmed responses ────────────────────────────────────────────────
@@ -1388,6 +1390,11 @@ function renderOverview(state: ViewState, nowMs: number): string {
         <div>
           <strong>Cross-Vendor Judge</strong>
           <div class="muted">Scores blinded seats across your ${run.rubric.length} rubric criteria.</div>
+          ${
+            round.judgeError
+              ? `<div class="tiny no-key-warning" role="note">The last attempt produced no usable verdict (${esc(round.judgeError)}). Nothing was scored. Run it again.</div>`
+              : ""
+          }
         </div>
         <button class="primary" id="btn-run-judge" ${state.busy ? "disabled" : ""}>Run Judge</button>
       </div>
@@ -1492,6 +1499,11 @@ function renderClaimMap(state: ViewState, deps: ViewDeps): string {
                   <span class="tiny">${cm.reactions.length} ${cm.reactions.length === 1 ? "reaction" : "reactions"}</span>
                 </div>
                 <div class="claim-quote">“${deps.inline(cm.quote)}”</div>
+                ${
+                  cm.quoteVerbatim === false
+                    ? `<div class="tiny paraphrase-note" role="note">Reviewer's paraphrase: these exact words are not in ${esc(shortSeatName(cm.originatorLabel))}'s answer. Check the answer before relying on it.</div>`
+                    : ""
+                }
                 ${rxLines}
               </div>
             </div>
