@@ -8,7 +8,11 @@ import type { ApiProviderId, ArenaConfig, ArenaRun, CandidateResult, ProviderSta
 import {
   computeLanePct,
   computeSignature,
+  applyDraftInput,
   createInitialViewState,
+  draftConfigPayload,
+  draftFromConfig,
+  draftKeyUpdates,
   formatCost,
   getLiveDurationMs,
   getLiveElapsedRunMs,
@@ -16,6 +20,7 @@ import {
   isRunActive,
   latestRound,
   renderApp,
+  type SettingsDraft,
   type ViewState,
 } from "../shared/ui-view.js";
 
@@ -102,6 +107,10 @@ function applyPayload(sc: Record<string, unknown> | undefined) {
   if (Array.isArray(sc.providers)) state.providers = sc.providers as ProviderStatus[];
   if (sc.config) state.config = sc.config as ArenaConfig;
   if (typeof sc.dotEnvPath === "string") state.dotEnvPath = sc.dotEnvPath;
+  // Seed the Settings draft from saved config, but never clobber unsaved edits.
+  if ((sc.config || Array.isArray(sc.providers)) && (!state.settingsDraft || !state.settingsDraft.dirty)) {
+    state.settingsDraft = draftFromConfig(state.config, state.providers);
+  }
 
   const didRender = render(false);
   const newTotalCost = state.activeRun?.totalEstimatedCostUsd ?? 0;
@@ -201,18 +210,127 @@ function render(force = false): boolean {
   const root = document.getElementById("root");
   if (!root) return false;
 
-  // Preserve scroll positions across structural updates
+  // Preserve scroll positions and keyboard focus across structural updates
   const prevWinScroll = window.scrollY;
   const prevMdScroll = document.querySelector<HTMLElement>(".md-body")?.scrollTop ?? 0;
+  const focused = document.activeElement as HTMLInputElement | null;
+  const focusId = focused && root.contains(focused) && focused.id ? focused.id : null;
+  let selStart: number | null = null;
+  let selEnd: number | null = null;
+  try {
+    selStart = focused?.selectionStart ?? null;
+    selEnd = focused?.selectionEnd ?? null;
+  } catch {
+    // selectionStart throws on checkbox/select elements
+  }
 
   root.innerHTML = renderApp(state, Date.now());
 
   bindEvents();
 
+  if (focusId) {
+    const el = document.getElementById(focusId) as HTMLInputElement | null;
+    if (el) {
+      el.focus({ preventScroll: true });
+      try {
+        if (selStart !== null && selEnd !== null) el.setSelectionRange(selStart, selEnd);
+      } catch {
+        // not a text input
+      }
+    }
+  }
+
   window.scrollTo(0, prevWinScroll);
   const mdEl = document.querySelector<HTMLElement>(".md-body");
   if (mdEl && prevMdScroll > 0) mdEl.scrollTop = prevMdScroll;
   return true;
+}
+
+// ── Settings: draft-backed form, key save, model detection ───────────
+function ensureDraft(): SettingsDraft {
+  if (!state.settingsDraft) state.settingsDraft = draftFromConfig(state.config, state.providers);
+  return state.settingsDraft;
+}
+
+function toolErrorText(res: { content?: unknown[] }, fallback: string): string {
+  const first = res.content?.[0] as { text?: unknown } | undefined;
+  return typeof first?.text === "string" && first.text ? first.text : fallback;
+}
+
+/**
+ * Saves any typed API keys via the app-only app_save_keys tool. On success the saved
+ * keys are cleared from the draft (they now live in the 0600 .env); on failure the
+ * draft is left untouched so nothing the user typed is lost. Returns saved provider ids.
+ */
+async function saveTypedKeys(): Promise<string[]> {
+  const draft = ensureDraft();
+  const updates = draftKeyUpdates(draft);
+  if (!Object.keys(updates).length) return [];
+  const res = await app.callServerTool({ name: "app_save_keys", arguments: updates });
+  if (res.isError) throw new Error(toolErrorText(res, "Failed to save API keys"));
+  const sc = res.structuredContent as { saved?: unknown; providers?: unknown } | undefined;
+  const saved = Array.isArray(sc?.saved) ? sc!.saved.map(String) : Object.keys(updates);
+  for (const p of Object.keys(updates) as ApiProviderId[]) draft.providers[p].key = "";
+  if (Array.isArray(sc?.providers)) state.providers = sc!.providers as ProviderStatus[];
+  return saved;
+}
+
+async function saveSettings(): Promise<void> {
+  const draft = ensureDraft();
+  state.busy = "Saving keys and settings…";
+  render(true);
+  try {
+    const savedKeys = await saveTypedKeys();
+    const cfgRes = await app.callServerTool({ name: "app_save_config", arguments: draftConfigPayload(draft) });
+    if (cfgRes.isError) throw new Error(toolErrorText(cfgRes, "Failed to save config"));
+    draft.dirty = false;
+    applyPayload(cfgRes.structuredContent as Record<string, unknown> | undefined);
+    await refreshState(state.activeRun?.id, true);
+    showToast(savedKeys.length ? `Saved keys (${savedKeys.join(", ")}) and settings.` : "Saved settings.");
+  } catch (err) {
+    // Draft (including any keys not yet saved) is intentionally kept so the user can retry.
+    showToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    state.busy = null;
+    render(true);
+  }
+}
+
+async function detectModels(): Promise<void> {
+  state.busy = "Detecting live models across all providers…";
+  render(true);
+  try {
+    // The server only reads saved keys, so persist anything typed first.
+    const savedKeys = await saveTypedKeys();
+    const res = await app.callServerTool({ name: "app_detect_models", arguments: { force_refresh: true } });
+    if (res.isError) throw new Error(toolErrorText(res, "Model detection failed"));
+    state.discoveredModels = (res.structuredContent ?? {}) as UiState["discoveredModels"];
+    showToast(savedKeys.length ? `Saved keys (${savedKeys.join(", ")}) and detected live models.` : "Detected live models.");
+  } catch (err) {
+    showToast(`Model detection failed: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    state.busy = null;
+    render(true);
+  }
+}
+
+function bindSettingsEvents() {
+  document.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-draft]").forEach((el) => {
+    const isCheckbox = el instanceof HTMLInputElement && el.type === "checkbox";
+    const isText = el instanceof HTMLInputElement && !isCheckbox;
+    const onChange = () => {
+      const field = el.dataset.draft ?? "";
+      const value = isCheckbox ? (el as HTMLInputElement).checked : el.value;
+      if (!applyDraftInput(ensureDraft(), field, value)) return;
+      // Text fields update silently (no re-render while typing); toggles/selects re-render
+      // so badges and the unsaved-changes note stay in sync.
+      if (!isText) render(true);
+    };
+    el.addEventListener(isText ? "input" : "change", onChange);
+  });
+
+  document.getElementById("btn-detect-models")?.addEventListener("click", () => void detectModels());
+  document.getElementById("btn-save-settings")?.addEventListener("click", () => void saveSettings());
 }
 
 function bindEvents() {
@@ -351,112 +469,7 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("btn-detect-models")?.addEventListener("click", async () => {
-    state.busy = "Detecting live models across all providers…";
-    render(true);
-    try {
-      const res = await app.callServerTool({
-        name: "app_detect_models",
-        arguments: { force_refresh: true },
-      });
-      state.discoveredModels = (res.structuredContent ?? {}) as UiState["discoveredModels"];
-      showToast("Detected live models.");
-    } catch (err) {
-      showToast(`Model detection failed: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      state.busy = null;
-      render(true);
-    }
-  });
-
-  document.querySelectorAll<HTMLInputElement>("[data-provider-toggle]").forEach((el) => {
-    el.addEventListener("change", () => {
-      const p = el.dataset.providerToggle;
-      if (!p) return;
-      const on = el.checked;
-      const card = document.querySelector<HTMLElement>(`[data-provider-card="${p}"]`);
-      const badge = document.querySelector<HTMLElement>(`[data-provider-badge="${p}"]`);
-      card?.classList.toggle("is-disabled", !on);
-      if (badge && card?.dataset.configured === "1") {
-        badge.className = on ? "pill ok" : "pill";
-        badge.innerHTML = on ? `<span class="pill-dot"></span>Active` : "Paused";
-      }
-    });
-  });
-
-  document.getElementById("btn-save-settings")?.addEventListener("click", async () => {
-    const keyUpdates: Record<string, string> = {};
-    for (const p of ["anthropic", "openai", "xai", "gemini"] as const) {
-      const el = document.getElementById(`key-${p}`) as HTMLInputElement | null;
-      if (el && el.value.trim()) keyUpdates[p] = el.value.trim();
-    }
-
-    const readModel = (p: ApiProviderId) => {
-      const sel = document.getElementById(`model-select-${p}`) as HTMLSelectElement | null;
-      const inp = document.getElementById(`model-input-${p}`) as HTMLInputElement | null;
-      return (sel?.value ?? inp?.value ?? "").trim() || undefined;
-    };
-
-    const readEffort = (p: ApiProviderId) =>
-      (document.getElementById(`effort-${p}`) as HTMLSelectElement | null)?.value || undefined;
-
-    const readEnabled = (p: ApiProviderId) =>
-      (document.getElementById(`enabled-${p}`) as HTMLInputElement | null)?.checked;
-
-    const configPayload = {
-      anthropicModel: readModel("anthropic"),
-      openaiModel: readModel("openai"),
-      xaiModel: readModel("xai"),
-      geminiModel: readModel("gemini"),
-      anthropicEffort: readEffort("anthropic"),
-      openaiEffort: readEffort("openai"),
-      xaiEffort: readEffort("xai"),
-      geminiEffort: readEffort("gemini"),
-      anthropicEnabled: readEnabled("anthropic"),
-      openaiEnabled: readEnabled("openai"),
-      xaiEnabled: readEnabled("xai"),
-      geminiEnabled: readEnabled("gemini"),
-      includeNativeGemini: (document.getElementById("cfg-gemini") as HTMLInputElement | null)?.checked,
-      defaultJudgeProvider: (document.getElementById("cfg-judge") as HTMLSelectElement | null)?.value,
-      defaultMode: (document.getElementById("cfg-mode") as HTMLSelectElement | null)?.value,
-      defaultRunReactions: (document.getElementById("cfg-reactions") as HTMLInputElement | null)?.checked,
-      blindByDefault: (document.getElementById("cfg-blind") as HTMLInputElement | null)?.checked,
-    };
-
-    state.busy = "Saving keys and settings…";
-    render(true);
-    try {
-      let savedKeys: string[] = [];
-      if (Object.keys(keyUpdates).length) {
-        const keyRes = await app.callServerTool({ name: "app_save_keys", arguments: keyUpdates });
-        if (keyRes.isError) {
-          throw new Error(
-            String((keyRes.content?.[0] as { text?: string } | undefined)?.text ?? "Failed to save API keys")
-          );
-        }
-        const sc = keyRes.structuredContent as { saved?: string[] } | undefined;
-        savedKeys = sc?.saved ?? Object.keys(keyUpdates);
-      }
-
-      const cfgRes = await app.callServerTool({
-        name: "app_save_config",
-        arguments: configPayload,
-      });
-      if (cfgRes.isError) {
-        throw new Error(
-          String((cfgRes.content?.[0] as { text?: string } | undefined)?.text ?? "Failed to save config")
-        );
-      }
-
-      await refreshState(state.activeRun?.id, true);
-      showToast(savedKeys.length ? `Saved keys (${savedKeys.join(", ")}) and settings.` : "Saved settings.");
-    } catch (err) {
-      showToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      state.busy = null;
-      render(true);
-    }
-  });
+  bindSettingsEvents();
 
   document.getElementById("round2-input")?.addEventListener("input", (e) => {
     state.round2Prompt = (e.target as HTMLInputElement).value;

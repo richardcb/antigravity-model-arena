@@ -9,16 +9,138 @@
 import type {
   ApiProviderId,
   ArenaConfig,
+  ArenaMode,
   ArenaRound,
   ArenaRun,
   CandidateResult,
   ClaimGroupBucket,
   ProviderId,
   ProviderStatus,
+  ReasoningEffort,
   RunSummary,
 } from "./types.js";
 
 export type TabId = "overview" | "claims" | "candidates" | "settings";
+
+export const API_PROVIDERS: ApiProviderId[] = ["anthropic", "openai", "gemini", "xai"];
+const EFFORTS: ReasoningEffort[] = ["high", "medium", "low", "none"];
+const JUDGE_PROVIDERS: ApiProviderId[] = ["anthropic", "openai", "xai"];
+
+export interface ProviderDraft {
+  /** Typed-but-unsaved API key. Never pre-filled from the server (keys are write-only). */
+  key: string;
+  model: string;
+  effort: ReasoningEffort;
+  enabled: boolean;
+}
+
+/**
+ * In-memory copy of the Settings form. Rendering reads from here (not from config),
+ * so a re-render never wipes what the user typed. Re-seeded from config only while clean.
+ */
+export interface SettingsDraft {
+  providers: Record<ApiProviderId, ProviderDraft>;
+  defaultJudgeProvider: ApiProviderId;
+  defaultMode: ArenaMode;
+  defaultRunReactions: boolean;
+  blindByDefault: boolean;
+  includeNativeGemini: boolean;
+  /** True once the user changed anything since the last seed/save. */
+  dirty: boolean;
+}
+
+export function draftFromConfig(cfg: ArenaConfig | null, providers: ProviderStatus[] = []): SettingsDraft {
+  const status = new Map(providers.map((p) => [p.provider, p]));
+  const prov = {} as Record<ApiProviderId, ProviderDraft>;
+  for (const p of API_PROVIDERS) {
+    const c = cfg?.providers?.[p];
+    const st = status.get(p);
+    const effort = EFFORTS.includes(c?.effort as ReasoningEffort) ? (c!.effort as ReasoningEffort) : "high";
+    prov[p] = {
+      key: "",
+      model: typeof c?.model === "string" ? c.model : typeof st?.model === "string" ? st.model : "",
+      effort,
+      enabled:
+        typeof c?.enabled === "boolean" ? c.enabled : typeof st?.enabled === "boolean" ? st.enabled : p !== "xai",
+    };
+  }
+  return {
+    providers: prov,
+    defaultJudgeProvider: JUDGE_PROVIDERS.includes(cfg?.defaultJudgeProvider as ApiProviderId)
+      ? (cfg!.defaultJudgeProvider as ApiProviderId)
+      : "anthropic",
+    defaultMode: cfg?.defaultMode === "tools" ? "tools" : "grounded",
+    defaultRunReactions: Boolean(cfg?.defaultRunReactions),
+    blindByDefault: Boolean(cfg?.blindByDefault),
+    includeNativeGemini: Boolean(cfg?.includeNativeGemini),
+    dirty: false,
+  };
+}
+
+/**
+ * Applies one form event to the draft. `field` is the element's data-draft attribute:
+ * "key:<p>", "model:<p>", "effort:<p>", "enabled:<p>", or a top-level default name.
+ * Returns true if the draft changed.
+ */
+export function applyDraftInput(draft: SettingsDraft, field: string, value: string | boolean): boolean {
+  const [kind, provider] = field.split(":") as [string, ApiProviderId | undefined];
+  if (provider !== undefined) {
+    if (!API_PROVIDERS.includes(provider)) return false;
+    const pd = draft.providers[provider];
+    if (kind === "key") pd.key = String(value);
+    else if (kind === "model") pd.model = String(value);
+    else if (kind === "effort") {
+      if (!EFFORTS.includes(value as ReasoningEffort)) return false;
+      pd.effort = value as ReasoningEffort;
+    } else if (kind === "enabled") pd.enabled = Boolean(value);
+    else return false;
+  } else if (kind === "defaultJudgeProvider") {
+    if (!JUDGE_PROVIDERS.includes(value as ApiProviderId)) return false;
+    draft.defaultJudgeProvider = value as ApiProviderId;
+  } else if (kind === "defaultMode") {
+    draft.defaultMode = value === "tools" ? "tools" : "grounded";
+  } else if (kind === "defaultRunReactions") draft.defaultRunReactions = Boolean(value);
+  else if (kind === "blindByDefault") draft.blindByDefault = Boolean(value);
+  else if (kind === "includeNativeGemini") draft.includeNativeGemini = Boolean(value);
+  else return false;
+  draft.dirty = true;
+  return true;
+}
+
+/** Keys typed into the draft (trimmed, non-empty only), in the shape app_save_keys expects. */
+export function draftKeyUpdates(draft: SettingsDraft): Partial<Record<ApiProviderId, string>> {
+  const out: Partial<Record<ApiProviderId, string>> = {};
+  for (const p of API_PROVIDERS) {
+    const k = draft.providers[p].key.trim();
+    if (k) out[p] = k;
+  }
+  return out;
+}
+
+/** The app_save_config argument object for the current draft. */
+export function draftConfigPayload(draft: SettingsDraft): Record<string, string | boolean | undefined> {
+  const d = draft.providers;
+  const model = (p: ApiProviderId) => d[p].model.trim() || undefined;
+  return {
+    anthropicModel: model("anthropic"),
+    openaiModel: model("openai"),
+    xaiModel: model("xai"),
+    geminiModel: model("gemini"),
+    anthropicEffort: d.anthropic.effort,
+    openaiEffort: d.openai.effort,
+    xaiEffort: d.xai.effort,
+    geminiEffort: d.gemini.effort,
+    anthropicEnabled: d.anthropic.enabled,
+    openaiEnabled: d.openai.enabled,
+    xaiEnabled: d.xai.enabled,
+    geminiEnabled: d.gemini.enabled,
+    includeNativeGemini: draft.includeNativeGemini,
+    defaultJudgeProvider: draft.defaultJudgeProvider,
+    defaultMode: draft.defaultMode,
+    defaultRunReactions: draft.defaultRunReactions,
+    blindByDefault: draft.blindByDefault,
+  };
+}
 
 export interface ViewState {
   activeRun: ArenaRun | null;
@@ -42,6 +164,8 @@ export interface ViewState {
   justRevealedAt: number;
   justBumpedGraftAt: number;
   recentlyLockedLabels: Set<string>;
+  /** Settings form draft; null until the first config arrives. */
+  settingsDraft: SettingsDraft | null;
   /** Memo of first-seen start times for seats that have no server timestamp (key: runId:round:label). */
   seatFirstSeenMs: Map<string, number>;
 }
@@ -76,6 +200,7 @@ export function createInitialViewState(): ViewState {
     justRevealedAt: 0,
     justBumpedGraftAt: 0,
     recentlyLockedLabels: new Set(),
+    settingsDraft: null,
     seatFirstSeenMs: new Map(),
   };
 }
@@ -1093,7 +1218,7 @@ function renderCandidates(state: ViewState, deps: ViewDeps): string {
 }
 
 function renderSettings(state: ViewState): string {
-  const cfg = state.config;
+  const draft = state.settingsDraft ?? draftFromConfig(state.config, state.providers);
   const provMap = Object.fromEntries(state.providers.map((p) => [p.provider, p]));
   const providersMeta: Array<{ id: ApiProviderId; name: string }> = [
     { id: "anthropic", name: "Anthropic" },
@@ -1105,7 +1230,8 @@ function renderSettings(state: ViewState): string {
   const cardsHtml = providersMeta
     .map(({ id: p, name }) => {
       const st = provMap[p];
-      const enabled = cfg?.providers[p]?.enabled ?? st?.enabled ?? p !== "xai";
+      const pd = draft.providers[p];
+      const enabled = pd.enabled;
       const badge = st?.configured
         ? enabled
           ? `<span class="pill ok" data-provider-badge="${p}"><span class="pill-dot"></span>Active</span>`
@@ -1116,11 +1242,11 @@ function renderSettings(state: ViewState): string {
 
       const discovered = state.discoveredModels[p];
       const modelControl = discovered?.models?.length
-        ? `<select id="model-select-${p}">${discovered.models
+        ? `<select id="model-select-${p}" data-draft="model:${p}">${discovered.models
             .slice(0, 40)
-            .map((m) => `<option value="${esc(m)}" ${cfg?.providers[p].model === m ? "selected" : ""}>${esc(m)}</option>`)
+            .map((m) => `<option value="${esc(m)}" ${pd.model === m ? "selected" : ""}>${esc(m)}</option>`)
             .join("")}</select>`
-        : `<input type="text" id="model-input-${p}" value="${esc(cfg?.providers[p].model ?? "")}" placeholder="Model ID" />`;
+        : `<input type="text" id="model-input-${p}" data-draft="model:${p}" value="${esc(pd.model)}" placeholder="Model ID" />`;
 
       return `
         <div class="provider-card ${enabled ? "" : "is-disabled"}" data-provider-card="${p}" data-configured="${st?.configured ? "1" : "0"}">
@@ -1132,22 +1258,22 @@ function renderSettings(state: ViewState): string {
             <div class="provider-header-right">
               ${badge}
               <label class="switch" title="Include ${esc(name)} in default runs">
-                <input type="checkbox" id="enabled-${p}" data-provider-toggle="${p}" ${enabled ? "checked" : ""} aria-label="Include ${esc(name)} in default runs" />
+                <input type="checkbox" id="enabled-${p}" data-draft="enabled:${p}" ${enabled ? "checked" : ""} aria-label="Include ${esc(name)} in default runs" />
                 <span class="switch-slider"></span>
               </label>
             </div>
           </div>
           <div class="provider-card-fields">
-            <input id="key-${p}" type="password" placeholder="${
+            <input id="key-${p}" type="password" data-draft="key:${p}" value="${esc(pd.key)}" aria-label="${esc(name)} API key" placeholder="${
         st?.configured ? "•••••••••••• (leave blank to keep)" : "Paste API key…"
       }" autocomplete="off" />
             <div class="model-effort-row">
               ${modelControl}
-              <select id="effort-${p}" aria-label="${esc(name)} effort">
-                ${(["high", "medium", "low", "none"] as const)
+              <select id="effort-${p}" data-draft="effort:${p}" aria-label="${esc(name)} effort">
+                ${EFFORTS
                   .map(
                     (ef) =>
-                      `<option value="${ef}" ${(cfg?.providers[p].effort ?? "high") === ef ? "selected" : ""}>${
+                      `<option value="${ef}" ${pd.effort === ef ? "selected" : ""}>${
                         ef[0].toUpperCase() + ef.slice(1)
                       }</option>`
                   )
@@ -1177,35 +1303,36 @@ function renderSettings(state: ViewState): string {
       <div class="defaults-select-grid">
         <div class="field-col">
           <span class="metric-label">Cross-Judge</span>
-          <select id="cfg-judge">
-            ${(["anthropic", "openai", "xai"] as ApiProviderId[])
-              .map((p) => `<option value="${p}" ${cfg?.defaultJudgeProvider === p ? "selected" : ""}>${p}</option>`)
+          <select id="cfg-judge" data-draft="defaultJudgeProvider" aria-label="Cross-judge provider">
+            ${JUDGE_PROVIDERS
+              .map((p) => `<option value="${p}" ${draft.defaultJudgeProvider === p ? "selected" : ""}>${p}</option>`)
               .join("")}
           </select>
         </div>
         <div class="field-col">
           <span class="metric-label">Default Mode</span>
-          <select id="cfg-mode">
-            <option value="grounded" ${cfg?.defaultMode === "grounded" ? "selected" : ""}>Grounded</option>
-            <option value="tools" ${cfg?.defaultMode === "tools" ? "selected" : ""}>Tools</option>
+          <select id="cfg-mode" data-draft="defaultMode" aria-label="Default mode">
+            <option value="grounded" ${draft.defaultMode === "grounded" ? "selected" : ""}>Grounded</option>
+            <option value="tools" ${draft.defaultMode === "tools" ? "selected" : ""}>Tools</option>
           </select>
         </div>
       </div>
 
       <label class="toggle-row">
         <span class="muted">Run peer reactions automatically</span>
-        <span class="switch"><input type="checkbox" id="cfg-reactions" ${cfg?.defaultRunReactions ? "checked" : ""} /><span class="switch-slider"></span></span>
+        <span class="switch"><input type="checkbox" id="cfg-reactions" data-draft="defaultRunReactions" ${draft.defaultRunReactions ? "checked" : ""} /><span class="switch-slider"></span></span>
       </label>
 
       <label class="toggle-row">
         <span class="muted">Blind seats by default</span>
-        <span class="switch"><input type="checkbox" id="cfg-blind" ${cfg?.blindByDefault ? "checked" : ""} /><span class="switch-slider"></span></span>
+        <span class="switch"><input type="checkbox" id="cfg-blind" data-draft="blindByDefault" ${draft.blindByDefault ? "checked" : ""} /><span class="switch-slider"></span></span>
       </label>
 
       <label class="toggle-row">
         <span class="muted">Use Antigravity Gemini fallback if no key</span>
-        <span class="switch"><input type="checkbox" id="cfg-gemini" ${cfg?.includeNativeGemini ? "checked" : ""} /><span class="switch-slider"></span></span>
+        <span class="switch"><input type="checkbox" id="cfg-gemini" data-draft="includeNativeGemini" ${draft.includeNativeGemini ? "checked" : ""} /><span class="switch-slider"></span></span>
       </label>
+      ${draft.dirty ? `<div class="tiny" style="color:var(--warn)">Unsaved changes — press Save Settings to keep them.</div>` : ""}
     </div>
   `;
 }
