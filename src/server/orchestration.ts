@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { addUsage, DEFAULT_CONFIG, getApiKey, loadConfig, zeroUsage } from "./config.js";
+import { addUsage, DEFAULT_CONFIG, ENV_VAR_BY_PROVIDER, getApiKey, loadConfig, zeroUsage } from "./config.js";
 import { runProviderCompletion } from "./providers.js";
 import { RunStore } from "./storage.js";
-import { listCandidateArtifacts, packGroundingFiles } from "./workspace-tools.js";
+import { configureSandbox } from "./sandbox.js";
+import { listCandidateArtifacts, packGroundingFiles, writeFileExclusive } from "./workspace-tools.js";
 import type {
   ApiProviderId,
   ArenaMode,
@@ -53,6 +54,19 @@ const BUCKET_ORDER: Record<ClaimGroupBucket, number> = {
   Pivotal: 2,
   Kept: 3,
 };
+
+/**
+ * Tells the sandbox which directory holds keys and run state (never readable by
+ * model-written code) and which secret values must never be echoed to a model.
+ */
+export function applySandboxPolicy(dataDir: string, allowUnsandboxedPython: boolean): void {
+  const secretValues: string[] = [];
+  for (const provider of Object.keys(ENV_VAR_BY_PROVIDER) as ApiProviderId[]) {
+    const key = getApiKey(dataDir, provider).key;
+    if (key) secretValues.push(key);
+  }
+  configureSandbox({ allowUnsandboxedPython, protectedReadPaths: [dataDir], secretValues });
+}
 
 export function shuffleArray<T>(items: T[]): T[] {
   const copy = [...items];
@@ -291,6 +305,7 @@ export async function createArenaRun(opts: {
   const judgeProvider =
     judgeOrder.find((p) => p !== "gemini" && getApiKey(opts.dataDir, p).key !== null) ?? "anthropic";
 
+  applySandboxPolicy(opts.dataDir, cfg.allowUnsandboxedPython === true);
   const { files, packedText } = await packGroundingFiles(workspacePath, opts.contextFiles ?? []);
   const runId = opts.store.generateRunId(opts.title);
 
@@ -393,6 +408,8 @@ export async function executeApiCandidates(opts: {
   const round = run.rounds[roundIdx];
   if (!round) throw new Error(`Round ${roundIdx} not found`);
 
+  applySandboxPolicy(opts.dataDir, cfg.allowUnsandboxedPython === true);
+
   const packedGrounding = loadSavedGrounding(opts.store, run.id);
   const { systemPrompt, userPrompt } = buildCandidatePrompts({
     run,
@@ -466,12 +483,10 @@ export async function executeApiCandidates(opts: {
         candidate.status = "completed";
         candidate.error = undefined;
 
-        // Write primary response.md into isolated candidate output dir for easy side-pane viewing
-        fs.writeFileSync(
-          path.join(candidate.outputDir, "response.md"),
-          res.text,
-          "utf8"
-        );
+        // Write primary response.md into the candidate output dir for side-pane viewing.
+        // The candidate could write to this directory, so never follow whatever it left
+        // at this name (symlink, hard link, named pipe).
+        writeFileExclusive(path.join(candidate.outputDir, "response.md"), res.text);
         candidate.artifacts = listCandidateArtifacts(candidate.outputDir);
       } catch (err) {
         candidate.status = "failed";
@@ -553,7 +568,7 @@ export function submitNativeCandidate(opts: {
   const fullText = seat.rationale && !opts.response.includes(seat.rationale)
     ? `${seat.response}\n\n## Alternatives Considered\n\n${seat.rationale}`
     : opts.response;
-  fs.writeFileSync(path.join(seat.outputDir, "response.md"), fullText, "utf8");
+  writeFileExclusive(path.join(seat.outputDir, "response.md"), fullText);
   seat.artifacts = listCandidateArtifacts(seat.outputDir);
 
   const anyStillRunning = round.candidates.some((c) => c.status === "running");

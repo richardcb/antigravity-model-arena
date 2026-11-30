@@ -1,11 +1,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import type { CandidateArtifact, GroundingFileInfo } from "../shared/types.js";
-
-const execFileAsync = promisify(execFile);
+import {
+  SandboxUnavailableError,
+  execSandboxed,
+  findOnPath,
+  getPythonRuntime,
+  getSandboxSupportDir,
+  isProtectedPath,
+  redactSecrets,
+} from "./sandbox.js";
 
 const IGNORED_DIRS = new Set([
   ".git",
@@ -131,6 +136,125 @@ export function assertWithinRoot(rootDir: string, targetPath: string): string {
   return finalPath;
 }
 
+/** Largest file the server will read fully into memory on its own (event-loop) thread. */
+const MAX_SYNC_READ_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Throws unless the path is a regular file. Named pipes, sockets and devices
+ * would block a synchronous read forever and freeze the whole server.
+ */
+export function assertRegularFile(absolutePath: string): fs.Stats {
+  const st = fs.statSync(absolutePath);
+  if (!st.isFile()) {
+    throw new Error(`Not a regular file: ${path.basename(absolutePath)}`);
+  }
+  return st;
+}
+
+/**
+ * Reads at most MAX_SYNC_READ_BYTES of a regular file as UTF-8 so one huge
+ * file cannot stall the server or exhaust its memory.
+ */
+function readTextBounded(absolutePath: string): { text: string; bytes: number; clippedBytes: number } {
+  const st = assertRegularFile(absolutePath);
+  if (st.size <= MAX_SYNC_READ_BYTES) {
+    return { text: fs.readFileSync(absolutePath, "utf8"), bytes: st.size, clippedBytes: 0 };
+  }
+  const fd = fs.openSync(absolutePath, "r");
+  try {
+    const buf = Buffer.alloc(MAX_SYNC_READ_BYTES);
+    const read = fs.readSync(fd, buf, 0, MAX_SYNC_READ_BYTES, 0);
+    return {
+      text: buf.subarray(0, read).toString("utf8"),
+      bytes: st.size,
+      clippedBytes: st.size - read,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Writes a file the server owns into a directory a candidate can write to.
+ * Whatever is already at that name (symlink, hard link, named pipe, directory)
+ * is removed first and the file is created with O_EXCL | O_NOFOLLOW, so the
+ * write can never be redirected to another file or block on a pipe.
+ */
+export function writeFileExclusive(targetPath: string, content: string): void {
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isDirectory()) {
+      fs.rmSync(targetPath, { recursive: true, force: true });
+    } else {
+      fs.unlinkSync(targetPath);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const flags =
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(targetPath, flags, 0o644);
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+const EXTRACTOR_TIMEOUT_MS = 15_000;
+const EXTRACTOR_MAX_BUFFER = 4 * 1024 * 1024;
+
+function extractorEnv(): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/bin:/bin:/opt/homebrew/bin",
+    HOME: os.homedir(),
+    PYTHONDONTWRITEBYTECODE: "1",
+    ...(process.env.PYTHONPATH ? { PYTHONPATH: process.env.PYTHONPATH } : {}),
+  };
+}
+
+/**
+ * Runs one of our fixed extractor snippets over an untrusted document. The
+ * process gets a minimal environment (no API keys), an empty working directory
+ * (so `python -c` cannot import a module planted next to the server) and, where
+ * an OS sandbox exists, read access to that one file only and no network.
+ */
+async function runPythonExtractor(code: string, absolutePath: string): Promise<string> {
+  const runtime = getPythonRuntime();
+  const cwd = path.join(getSandboxSupportDir(), "empty");
+  const { stdout } = await execSandboxed(runtime?.executable ?? "python3", ["-c", code, absolutePath], {
+    spec: { readPaths: [cwd], readFiles: [absolutePath], writePaths: [] },
+    cwd,
+    env: extractorEnv(),
+    timeoutMs: EXTRACTOR_TIMEOUT_MS,
+    maxBuffer: EXTRACTOR_MAX_BUFFER,
+    requireSandbox: false,
+  });
+  return stdout;
+}
+
+/** Same isolation for the native fallback converters (pdftotext, textutil). */
+async function runExtractorBinary(name: string, args: string[], absolutePath: string): Promise<string> {
+  const binary = findOnPath(name);
+  if (!binary) throw new Error(`${name} is not installed`);
+  const cwd = path.join(getSandboxSupportDir(), "empty");
+  const { stdout } = await execSandboxed(binary, args, {
+    spec: {
+      readPaths: [cwd],
+      readFiles: [absolutePath],
+      writePaths: [],
+      execFiles: [binary],
+      allowMachLookup: true,
+    },
+    cwd,
+    env: extractorEnv(),
+    timeoutMs: EXTRACTOR_TIMEOUT_MS,
+    maxBuffer: EXTRACTOR_MAX_BUFFER,
+    requireSandbox: false,
+  });
+  return stdout;
+}
+
 /**
  * Extracts readable text/preview from plain text, CSV, JSON, PDF, DOCX, or XLSX.
  * Never mutates the source file.
@@ -140,16 +264,14 @@ export async function extractReadableFile(
   maxChars = MAX_PACKED_FILE_CHARS
 ): Promise<{ text: string; truncated: boolean; kind: GroundingFileInfo["kind"] }> {
   const kind = detectKind(absolutePath);
+  assertRegularFile(absolutePath);
   let rawText = "";
   let structurallyTruncated = false;
 
   if (kind === "pdf") {
     try {
-      const { stdout } = await execFileAsync(
-        "python3",
-        [
-          "-c",
-          `import sys, pypdf
+      const stdout = await runPythonExtractor(
+        `import sys, pypdf
 reader = pypdf.PdfReader(sys.argv[1])
 parts = []
 for i, page in enumerate(reader.pages[:60], 1):
@@ -157,9 +279,7 @@ for i, page in enumerate(reader.pages[:60], 1):
 if len(reader.pages) > 60:
     parts.append(f"... [truncated: showing 60 of {len(reader.pages)} pages]")
 print("\\n".join(parts))`,
-          absolutePath,
-        ],
-        { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 }
+        absolutePath
       );
       rawText = stdout;
       if (/\.\.\. \[truncated: showing 60 of \d+ pages\]/.test(rawText)) {
@@ -167,10 +287,7 @@ print("\\n".join(parts))`,
       }
     } catch {
       try {
-        const { stdout } = await execFileAsync("pdftotext", [absolutePath, "-"], {
-          timeout: 15_000,
-          maxBuffer: 4 * 1024 * 1024,
-        });
+        const stdout = await runExtractorBinary("pdftotext", [absolutePath, "-"], absolutePath);
         rawText = stdout;
       } catch (err) {
         rawText = `[Could not extract PDF text: ${String(err)}]`;
@@ -178,11 +295,8 @@ print("\\n".join(parts))`,
     }
   } else if (kind === "docx") {
     try {
-      const { stdout } = await execFileAsync(
-        "python3",
-        [
-          "-c",
-          `import sys, docx
+      const stdout = await runPythonExtractor(
+        `import sys, docx
 from docx.oxml.text.paragraph import CT_P
 from docx.oxml.table import CT_Tbl
 from docx.table import Table
@@ -201,9 +315,7 @@ for child in doc.element.body.iterchildren():
         if len(t.rows) > 50:
             lines.append(f"... [truncated table: showing 50 of {len(t.rows)} rows]")
 print("\\n".join(lines))`,
-          absolutePath,
-        ],
-        { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 }
+        absolutePath
       );
       rawText = stdout;
       if (/\.\.\. \[truncated table: showing 50 of \d+ rows\]/.test(rawText)) {
@@ -211,10 +323,11 @@ print("\\n".join(lines))`,
       }
     } catch {
       try {
-        const { stdout } = await execFileAsync("textutil", ["-convert", "txt", "-stdout", absolutePath], {
-          timeout: 15_000,
-          maxBuffer: 4 * 1024 * 1024,
-        });
+        const stdout = await runExtractorBinary(
+          "textutil",
+          ["-convert", "txt", "-stdout", absolutePath],
+          absolutePath
+        );
         rawText = stdout;
       } catch (err) {
         rawText = `[Could not extract document text: ${String(err)}]`;
@@ -222,11 +335,8 @@ print("\\n".join(lines))`,
     }
   } else if (kind === "xlsx") {
     try {
-      const { stdout } = await execFileAsync(
-        "python3",
-        [
-          "-c",
-          `import sys, openpyxl
+      const stdout = await runPythonExtractor(
+        `import sys, openpyxl
 wb = openpyxl.load_workbook(sys.argv[1], read_only=True, data_only=True)
 out = []
 for name in wb.sheetnames[:10]:
@@ -240,9 +350,7 @@ for name in wb.sheetnames[:10]:
 if len(wb.sheetnames) > 10:
     out.append(f"... [truncated: showing 10 of {len(wb.sheetnames)} sheets]")
 print("\\n".join(out))`,
-          absolutePath,
-        ],
-        { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 }
+        absolutePath
       );
       rawText = stdout;
       if (
@@ -255,23 +363,25 @@ print("\\n".join(out))`,
       rawText = `[Could not extract spreadsheet: ${String(err)}]`;
     }
   } else if (kind === "csv") {
-    const content = fs.readFileSync(absolutePath, "utf8");
-    const lines = content.split(/\r?\n/);
+    const bounded = readTextBounded(absolutePath);
+    const lines = bounded.text.split(/\r?\n/);
     const totalRows = Math.max(0, lines.filter((l) => l.trim().length > 0).length - 1);
-    const header = `CSV metadata: ~${totalRows} data rows, ${Buffer.byteLength(content, "utf8")} bytes\n`;
+    const header = bounded.clippedBytes
+      ? `CSV metadata: ${bounded.bytes} bytes (large file: only the first ${MAX_SYNC_READ_BYTES} bytes were scanned, at least ${totalRows} data rows)\n`
+      : `CSV metadata: ~${totalRows} data rows, ${bounded.bytes} bytes\n`;
     rawText = header + lines.slice(0, 200).join("\n");
     if (lines.length > 200) {
       rawText += `\n... (${lines.length - 200} more lines)`;
       structurallyTruncated = true;
     }
   } else {
-    const buf = fs.readFileSync(absolutePath);
+    const bounded = readTextBounded(absolutePath);
     // Reject obvious binary files
-    const sample = buf.subarray(0, Math.min(buf.length, 4096));
-    if (sample.includes(0)) {
-      rawText = `[Binary file: ${buf.length} bytes, extension ${path.extname(absolutePath) || "none"}]`;
+    if (bounded.text.slice(0, 4096).includes("\u0000")) {
+      rawText = `[Binary file: ${bounded.bytes} bytes, extension ${path.extname(absolutePath) || "none"}]`;
     } else {
-      rawText = buf.toString("utf8");
+      rawText = bounded.text;
+      if (bounded.clippedBytes) structurallyTruncated = true;
     }
   }
 
@@ -297,6 +407,8 @@ export async function packGroundingFiles(
         ? assertWithinRoot(workspacePath, fp)
         : path.resolve(fp);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    // Keys and run state (hidden rubric, other seats' drafts) are never grounding material.
+    if (isProtectedPath(abs)) continue;
     const stat = fs.statSync(abs);
     const remaining = Math.max(2_000, MAX_TOTAL_PACKED_CHARS - totalChars);
     if (totalChars >= MAX_TOTAL_PACKED_CHARS) break;
@@ -440,6 +552,133 @@ function trimTail(text: string, maxChars: number): string {
 
 export const RUN_PYTHON_STDOUT_CAP = 10_000;
 export const RUN_PYTHON_FAIL_STDOUT_CAP = 5_000;
+
+/** Largest single file a run_python script may write (RLIMIT_FSIZE). */
+export const RUN_PYTHON_MAX_FILE_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Wrapper that launches the model's script via runpy.run_path(..., run_name="__main__")
+ * so tracebacks show exact user line numbers and __name__ == "__main__" works.
+ *
+ * It sets hard resource limits and installs a guarded open() plus an audit hook
+ * that turn writes outside OUTPUT_DIR and subprocess attempts into clear
+ * PermissionErrors. The hook is a usability layer: Python code can disable it,
+ * so the OS sandbox in sandbox.ts is the only security boundary.
+ */
+const PYTHON_WRAPPER = `import builtins, json, os, pathlib, runpy, sys, urllib.parse
+
+_cfg = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+
+def _limit(name, value):
+    try:
+        import resource
+        res = getattr(resource, name)
+        _soft, hard = resource.getrlimit(res)
+        new = value if hard == resource.RLIM_INFINITY else min(value, hard)
+        resource.setrlimit(res, (new, new))
+    except Exception:
+        pass
+
+_limit("RLIMIT_CORE", 0)
+if _cfg.get("cpuSeconds"):
+    _limit("RLIMIT_CPU", int(_cfg["cpuSeconds"]))
+if _cfg.get("maxFileBytes"):
+    _limit("RLIMIT_FSIZE", int(_cfg["maxFileBytes"]))
+
+_OUT = pathlib.Path(os.environ["OUTPUT_DIR"]).resolve()
+_REAL_OPEN = builtins.open
+_WRITE_FLAGS = (
+    getattr(os, "O_WRONLY", 0)
+    | getattr(os, "O_RDWR", 0)
+    | getattr(os, "O_CREAT", 0)
+    | getattr(os, "O_APPEND", 0)
+    | getattr(os, "O_TRUNC", 0)
+)
+_DEVNULL = os.path.realpath(os.devnull)
+
+def _to_path_str(val):
+    raw = os.fspath(val)
+    if isinstance(raw, bytes):
+        raw = os.fsdecode(raw)
+    return raw
+
+def _is_within_out(path_val, base_dir=None):
+    raw = _to_path_str(path_val)
+    if raw == os.devnull or raw == "/dev/null" or os.path.realpath(raw) == _DEVNULL:
+        return True
+    p = pathlib.Path(raw)
+    if base_dir is not None and not p.is_absolute():
+        p = pathlib.Path(base_dir) / p
+    resolved = p.resolve()
+    return resolved == _OUT or _OUT in resolved.parents
+
+def _check_out(path_val, action="Write", base_dir=None):
+    if not _is_within_out(path_val, base_dir=base_dir):
+        raw = _to_path_str(path_val)
+        raise PermissionError(f"{action} blocked outside OUTPUT_DIR: {raw}")
+
+def _guarded_open(file, *a, **kw):
+    if isinstance(file, int):
+        return _REAL_OPEN(file, *a, **kw)
+    mode = a[0] if a else kw.get("mode", "r")
+    if any(m in str(mode) for m in ("w", "a", "x", "+")):
+        _check_out(file, "Write")
+    return _REAL_OPEN(file, *a, **kw)
+
+def _audit_hook(event, args):
+    if event == "open":
+        path_arg, mode, flags = args
+        if isinstance(path_arg, int):
+            return
+        is_write = (
+            (isinstance(mode, str) and any(m in mode for m in ("w", "a", "x", "+")))
+            or (isinstance(flags, int) and bool(flags & _WRITE_FLAGS))
+        )
+        if is_write:
+            _check_out(path_arg, "Write")
+    elif event in ("os.remove", "os.unlink", "os.rmdir", "os.mkdir", "shutil.rmtree"):
+        if args and not isinstance(args[0], int):
+            _check_out(args[0], f"Write ({event})")
+    elif event in ("os.chmod", "os.chown", "os.truncate"):
+        if args and not isinstance(args[0], int):
+            _check_out(args[0], f"Write ({event})")
+    elif event in ("os.rename", "os.replace", "os.link"):
+        if len(args) >= 2:
+            _check_out(args[0], f"Write ({event} src)")
+            _check_out(args[1], f"Write ({event} dst)")
+    elif event == "os.symlink":
+        if len(args) >= 2:
+            src, dst = args[0], args[1]
+            _check_out(dst, "Write (os.symlink dst)")
+            dst_parent = pathlib.Path(_to_path_str(dst)).resolve().parent
+            _check_out(src, "Write (os.symlink src)", base_dir=dst_parent)
+    elif event in ("subprocess.Popen", "os.system", "os.posix_spawn", "os.fork", "os.exec"):
+        raise PermissionError(f"Subprocess execution blocked: {event}")
+    elif event == "sqlite3.connect":
+        if args:
+            db = _to_path_str(args[0])
+            if db == ":memory:":
+                return
+            if db.startswith("file:"):
+                parsed = urllib.parse.urlsplit(db)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if qs.get("mode") == ["ro"]:
+                    return
+                if parsed.path in ("", ":memory:"):
+                    return
+                _check_out(parsed.path, "Write (sqlite3.connect)")
+            else:
+                _check_out(db, "Write (sqlite3.connect)")
+
+builtins.open = _guarded_open
+for _cand in _cfg.get("extraSitePaths", []):
+    if os.path.isdir(_cand) and _cand not in sys.path:
+        sys.path.append(_cand)
+_script = sys.argv[1]
+sys.argv = [_script]
+sys.addaudithook(_audit_hook)
+runpy.run_path(_script, run_name="__main__")
+`;
 
 export interface CompactMiddleResult {
   text: string;
@@ -940,13 +1179,25 @@ export interface ExecuteCandidateToolResult {
   omittedChars?: number;
 }
 
-export async function executeCandidateTool(opts: {
+interface ExecuteCandidateToolOptions {
   toolName: string;
   args: Record<string, unknown>;
   workspacePath: string | null;
   outputDir: string;
   pythonTimeoutMs: number;
-}): Promise<ExecuteCandidateToolResult> {
+}
+
+export async function executeCandidateTool(
+  opts: ExecuteCandidateToolOptions
+): Promise<ExecuteCandidateToolResult> {
+  const result = await executeCandidateToolUnredacted(opts);
+  // Everything returned here goes back to a vendor model; never echo a known API key.
+  return { ...result, output: redactSecrets(result.output) };
+}
+
+async function executeCandidateToolUnredacted(
+  opts: ExecuteCandidateToolOptions
+): Promise<ExecuteCandidateToolResult> {
   const { toolName, args, workspacePath, outputDir, pythonTimeoutMs } = opts;
 
   try {
@@ -972,6 +1223,7 @@ export async function executeCandidateTool(opts: {
       if (!workspacePath) return { ok: false, output: "No workspace directory was provided for this run." };
       const rel = String(args.path ?? "");
       const abs = assertWithinRoot(workspacePath, rel);
+      assertRegularFile(abs);
       const startLine = typeof args.start_line === "number" ? Math.max(1, Math.floor(args.start_line)) : undefined;
       const endLine = typeof args.end_line === "number" ? Math.max(1, Math.floor(args.end_line)) : undefined;
       const maxLines =
@@ -980,7 +1232,7 @@ export async function executeCandidateTool(opts: {
           : undefined;
 
       if (detectKind(abs) === "csv") {
-        const raw = fs.readFileSync(abs, "utf8");
+        const raw = readTextBounded(abs).text;
         const lines = raw.split(/\r?\n/);
         if (lines.length > 1 && lines[lines.length - 1] === "") {
           lines.pop();
@@ -1055,165 +1307,52 @@ export async function executeCandidateTool(opts: {
       if (!code.trim()) return { ok: false, output: "code must be non-empty" };
       fs.mkdirSync(outputDir, { recursive: true });
       const realOutputDir = fs.realpathSync(path.resolve(outputDir));
+      const runtime = getPythonRuntime();
+      if (!runtime) {
+        return { ok: false, output: "Python 3 was not found on this machine, so run_python is unavailable. Continue with read_file and search_files." };
+      }
       const runTag = `${Date.now()}_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
       const userScriptPath = path.join(realOutputDir, `_runner_script_${runTag}.py`);
-      const wrapperPath = path.join(realOutputDir, `_runner_wrap_${runTag}.py`);
-      // Run user script in its own file via runpy.run_path(..., run_name="__main__")
-      // so tracebacks show exact user line numbers and __name__ == "__main__" works.
-      // Defense-in-depth Layer 2: _guarded_open + sys.addaudithook restricting writes & subprocesses.
-      const wrapper = `import builtins, os, pathlib, runpy, sys, urllib.parse
-
-_OUT = pathlib.Path(os.environ["OUTPUT_DIR"]).resolve()
-_REAL_OPEN = builtins.open
-_WRITE_FLAGS = (
-    getattr(os, "O_WRONLY", 0)
-    | getattr(os, "O_RDWR", 0)
-    | getattr(os, "O_CREAT", 0)
-    | getattr(os, "O_APPEND", 0)
-    | getattr(os, "O_TRUNC", 0)
-)
-_DEVNULL = os.path.realpath(os.devnull)
-
-def _to_path_str(val):
-    raw = os.fspath(val)
-    if isinstance(raw, bytes):
-        raw = os.fsdecode(raw)
-    return raw
-
-def _is_within_out(path_val, base_dir=None):
-    raw = _to_path_str(path_val)
-    if raw == os.devnull or raw == "/dev/null" or os.path.realpath(raw) == _DEVNULL:
-        return True
-    p = pathlib.Path(raw)
-    if base_dir is not None and not p.is_absolute():
-        p = pathlib.Path(base_dir) / p
-    resolved = p.resolve()
-    return resolved == _OUT or _OUT in resolved.parents
-
-def _check_out(path_val, action="Write", base_dir=None):
-    if not _is_within_out(path_val, base_dir=base_dir):
-        raw = _to_path_str(path_val)
-        raise PermissionError(f"{action} blocked outside OUTPUT_DIR: {raw}")
-
-def _guarded_open(file, *a, **kw):
-    if isinstance(file, int):
-        return _REAL_OPEN(file, *a, **kw)
-    mode = a[0] if a else kw.get("mode", "r")
-    if any(m in str(mode) for m in ("w", "a", "x", "+")):
-        _check_out(file, "Write")
-    return _REAL_OPEN(file, *a, **kw)
-
-def _audit_hook(event, args):
-    if event == "open":
-        path_arg, mode, flags = args
-        if isinstance(path_arg, int):
-            return
-        is_write = (
-            (isinstance(mode, str) and any(m in mode for m in ("w", "a", "x", "+")))
-            or (isinstance(flags, int) and bool(flags & _WRITE_FLAGS))
-        )
-        if is_write:
-            _check_out(path_arg, "Write")
-    elif event in ("os.remove", "os.unlink", "os.rmdir", "os.mkdir", "shutil.rmtree"):
-        if args and not isinstance(args[0], int):
-            _check_out(args[0], f"Write ({event})")
-    elif event in ("os.chmod", "os.chown", "os.truncate"):
-        if args and not isinstance(args[0], int):
-            _check_out(args[0], f"Write ({event})")
-    elif event in ("os.rename", "os.replace", "os.link"):
-        if len(args) >= 2:
-            _check_out(args[0], f"Write ({event} src)")
-            _check_out(args[1], f"Write ({event} dst)")
-    elif event == "os.symlink":
-        if len(args) >= 2:
-            src, dst = args[0], args[1]
-            _check_out(dst, "Write (os.symlink dst)")
-            dst_parent = pathlib.Path(_to_path_str(dst)).resolve().parent
-            _check_out(src, "Write (os.symlink src)", base_dir=dst_parent)
-    elif event in ("subprocess.Popen", "os.system", "os.posix_spawn", "os.fork", "os.exec"):
-        raise PermissionError(f"Subprocess execution blocked: {event}")
-    elif event == "sqlite3.connect":
-        if args:
-            db = _to_path_str(args[0])
-            if db == ":memory:":
-                return
-            if db.startswith("file:"):
-                parsed = urllib.parse.urlsplit(db)
-                qs = urllib.parse.parse_qs(parsed.query)
-                if qs.get("mode") == ["ro"]:
-                    return
-                if parsed.path in ("", ":memory:"):
-                    return
-                _check_out(parsed.path, "Write (sqlite3.connect)")
-            else:
-                _check_out(db, "Write (sqlite3.connect)")
-
-builtins.open = _guarded_open
-_orig_home = os.environ.pop("_ARENA_ORIG_HOME", "")
-if _orig_home:
-    _pyver = f"{sys.version_info.major}.{sys.version_info.minor}"
-    for _cand in (
-        os.path.join(_orig_home, "Library", "Python", _pyver, "lib", "python", "site-packages"),
-        os.path.join(_orig_home, ".local", "lib", f"python{_pyver}", "site-packages"),
-    ):
-        if os.path.isdir(_cand) and _cand not in sys.path:
-            sys.path.append(_cand)
-_script = sys.argv[1]
-sys.argv = [_script]
-sys.addaudithook(_audit_hook)
-runpy.run_path(_script, run_name="__main__")
-`;
-      fs.writeFileSync(userScriptPath, code, "utf8");
-      fs.writeFileSync(wrapperPath, wrapper, "utf8");
-
-      // Defense-in-depth Layer 1: OS-level sandbox (macOS Seatbelt / Linux bubblewrap)
-      let execCmd = "python3";
-      let execArgs = [wrapperPath, userScriptPath];
-      if (process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec")) {
-        const escapedOut = realOutputDir.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-        const profile = `(version 1) (allow default) (deny file-write*) (allow file-write* (subpath "${escapedOut}") (literal "/dev/null") (literal "/dev/dtracehelper"))`;
-        execCmd = "/usr/bin/sandbox-exec";
-        execArgs = ["-p", profile, "python3", wrapperPath, userScriptPath];
-      } else if (process.platform === "linux") {
-        const bwrapPath = ["/usr/bin/bwrap", "/bin/bwrap"].find((p) => fs.existsSync(p));
-        if (bwrapPath) {
-          execCmd = bwrapPath;
-          execArgs = [
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--bind",
-            realOutputDir,
-            realOutputDir,
-            "--chdir",
-            realOutputDir,
-            "python3",
-            wrapperPath,
-            userScriptPath,
-          ];
-        }
-      }
+      // The wrapper lives in a server-owned directory the script cannot write to,
+      // so it cannot be shadowed or rewritten between calls.
+      const wrapperPath = path.join(getSandboxSupportDir(), "wrap.py");
+      if (!fs.existsSync(wrapperPath)) writeFileExclusive(wrapperPath, PYTHON_WRAPPER);
+      writeFileExclusive(userScriptPath, code);
+      const wrapperConfig = JSON.stringify({
+        cpuSeconds: Math.ceil(pythonTimeoutMs / 1000) * Math.max(1, os.cpus().length) + 10,
+        maxFileBytes: RUN_PYTHON_MAX_FILE_BYTES,
+        extraSitePaths: runtime.userSite ? [runtime.userSite] : [],
+      });
 
       try {
-        const { stdout, stderr } = await execFileAsync(execCmd, execArgs, {
-          cwd: realOutputDir,
-          timeout: pythonTimeoutMs,
-          maxBuffer: 2 * 1024 * 1024,
-          env: {
-            PATH: process.env.PATH ?? "/usr/bin:/bin:/opt/homebrew/bin",
-            HOME: realOutputDir,
-            TMPDIR: realOutputDir,
-            PYTHONDONTWRITEBYTECODE: "1",
-            WORKSPACE_DIR: workspacePath ?? "",
-            OUTPUT_DIR: realOutputDir,
-            _ARENA_ORIG_HOME: os.homedir(),
-            ...(process.env.PYTHONPATH ? { PYTHONPATH: process.env.PYTHONPATH } : {}),
-          },
-        });
+        // Layer 1 (the security boundary): OS sandbox. Layer 2 (the wrapper's audit
+        // hook) only gives the model clearer errors; it is not a boundary.
+        // -s: ignore the user site directory (HOME is the output dir, so a planted
+        // .pth file there would otherwise run before the wrapper on later calls).
+        const { stdout, stderr } = await execSandboxed(
+          runtime.executable,
+          ["-s", "-B", wrapperPath, userScriptPath, wrapperConfig],
+          {
+            spec: {
+              readPaths: workspacePath ? [workspacePath] : [],
+              readFiles: [wrapperPath],
+              writePaths: [realOutputDir],
+            },
+            cwd: realOutputDir,
+            timeoutMs: pythonTimeoutMs,
+            maxBuffer: 2 * 1024 * 1024,
+            requireSandbox: true,
+            env: {
+              PATH: process.env.PATH ?? "/usr/bin:/bin:/opt/homebrew/bin",
+              HOME: realOutputDir,
+              TMPDIR: realOutputDir,
+              PYTHONDONTWRITEBYTECODE: "1",
+              WORKSPACE_DIR: workspacePath ?? "",
+              OUTPUT_DIR: realOutputDir,
+              ...(process.env.PYTHONPATH ? { PYTHONPATH: process.env.PYTHONPATH } : {}),
+            },
+          }
+        );
         const stdoutCompacted = stdout ? compactMiddleWithStats(stdout, RUN_PYTHON_STDOUT_CAP) : null;
         const combined = [
           stdoutCompacted ? `STDOUT:\n${stdoutCompacted.text}` : "",
@@ -1233,6 +1372,12 @@ runpy.run_path(_script, run_name="__main__")
             : {}),
         };
       } catch (pyErr) {
+        if (pyErr instanceof SandboxUnavailableError) {
+          return {
+            ok: false,
+            output: `${pyErr.message} Continue the analysis with read_file and search_files instead.`,
+          };
+        }
         const e = pyErr as Error & {
           code?: number | string | null;
           signal?: string | null;
@@ -1262,12 +1407,10 @@ runpy.run_path(_script, run_name="__main__")
             : {}),
         };
       } finally {
-        for (const tmpPath of [wrapperPath, userScriptPath]) {
-          try {
-            fs.unlinkSync(tmpPath);
-          } catch {
-            // ignore
-          }
+        try {
+          fs.unlinkSync(userScriptPath);
+        } catch {
+          // ignore
         }
       }
     }
@@ -1316,7 +1459,14 @@ runpy.run_path(_script, run_name="__main__")
         return { ok: false, output: "Artifact parent directory escaped output directory." };
       }
       const content = String(args.content ?? "");
-      fs.writeFileSync(target, content, "utf8");
+      try {
+        if (fs.lstatSync(target).isDirectory()) {
+          return { ok: false, output: "Invalid filename; a directory already exists at that path." };
+        }
+      } catch {
+        // does not exist yet
+      }
+      writeFileExclusive(target, content);
       return { ok: true, output: `Wrote ${rawName} (${Buffer.byteLength(content, "utf8")} bytes)` };
     }
 

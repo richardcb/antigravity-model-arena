@@ -27,6 +27,12 @@ export interface ArenaConfig {
   maxToolTurns: number;
   pythonTimeoutMs: number;
   blindByDefault: boolean;
+  /**
+   * Opt-in: let run_python execute model-written code on a platform with no OS
+   * sandbox (anything other than macOS sandbox-exec or Linux bubblewrap).
+   * Off by default; with it off, run_python refuses to run there.
+   */
+  allowUnsandboxedPython?: boolean;
 }
 
 export interface ProviderStatus {

@@ -34,6 +34,7 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   maxToolTurns: 4,
   pythonTimeoutMs: 20_000,
   blindByDefault: true,
+  allowUnsandboxedPython: false,
 };
 
 /**
@@ -265,6 +266,8 @@ export function sanitizeConfig(raw: unknown, base: ArenaConfig): ArenaConfig {
     pythonTimeoutMs,
     blindByDefault:
       typeof raw.blindByDefault === "boolean" ? raw.blindByDefault : base.blindByDefault,
+    // Strictly opt-in: only the literal boolean true enables it.
+    allowUnsandboxedPython: raw.allowUnsandboxedPython === true,
   };
 }
 
