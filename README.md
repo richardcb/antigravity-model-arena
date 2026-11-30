@@ -70,7 +70,19 @@ The task text and the contents of any files you point Model Arena at are sent to
 
 ## Sandbox
 
-Candidates cannot modify your files: they get read-only access to the folder you choose and can write only to their own output directory. Python analysis runs inside an operating-system sandbox on macOS and on Linux (Linux uses `bwrap`, so install bubblewrap; without it Python falls back to in-process restrictions only). Windows has no OS sandbox layer, so treat Python isolation there as weaker.
+Candidates get read-only access to the folder you choose and can write only to their own output directory. The Python analysis tool runs model-written code, so it only runs inside an operating-system sandbox:
+
+| Platform | Sandbox | Python analysis tool |
+|---|---|---|
+| macOS | `sandbox-exec` (built in) | Available |
+| Linux | `bwrap` (install the `bubblewrap` package) | Available once `bwrap` is installed. The Linux profile has not yet been exercised in testing. |
+| Windows | None | Disabled. Candidates can still read and search files. |
+
+Inside the sandbox, code can read the workspace and its own output directory, has no network access, cannot start other programs, and cannot read file contents or directory listings in your home directory, your saved API keys, or other seats' work. (It can still test whether a given path exists.) `arena_status` reports the current state.
+
+To run the tool on a platform with no sandbox, set `"allowUnsandboxedPython": true` in `config.json` in the plugin data directory. Model-written code then runs with your full user permissions, so only do this for folders you trust completely.
+
+One known limit on macOS: sandboxed code can still read the launch environment of your other processes. If you put API keys in environment variables rather than saving them in the side pane, a prompt-injected model could print them into its answer. It has no network access to send them anywhere else. Saving keys in the pane avoids this.
 
 ## Troubleshooting
 
