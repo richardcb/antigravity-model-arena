@@ -1,4 +1,4 @@
-import { addUsage, estimateCostUsd, getApiKey, zeroUsage } from "./config.js";
+import { addUsage, effectiveInputTokens, estimateCostUsd, getApiKey, zeroUsage } from "./config.js";
 import {
   CANDIDATE_TOOL_DEFINITIONS,
   compactMiddle,
@@ -821,8 +821,8 @@ async function runAnthropic(
     const cacheWriteIn = data.usage?.cache_creation_input_tokens ?? 0;
     const turnInTok = uncachedIn + cacheReadIn + cacheWriteIn;
     const outTok = data.usage?.output_tokens ?? 0;
-    // Account for prompt cache discount (~10% on reads, 1.25x on writes)
-    const effectiveInTok = uncachedIn + Math.round(cacheReadIn * 0.1) + Math.round(cacheWriteIn * 1.25);
+    // Account for prompt cache discount on reads and the 1.25x surcharge on writes
+    const effectiveInTok = effectiveInputTokens(model, "anthropic", uncachedIn, cacheReadIn, cacheWriteIn);
     totalUsage = addUsage(totalUsage, {
       inputTokens: turnInTok,
       outputTokens: outTok,
@@ -1066,7 +1066,7 @@ async function runOpenAiResponses(
     const cachedTok = data.usage?.input_tokens_details?.cached_tokens ?? 0;
     const reasoningTok = data.usage?.output_tokens_details?.reasoning_tokens ?? 0;
     const outTok = data.usage?.output_tokens ?? 0;
-    const effectiveIn = Math.max(0, inTok - cachedTok) + Math.round(cachedTok * 0.1);
+    const effectiveIn = effectiveInputTokens(model, "openai", Math.max(0, inTok - cachedTok), cachedTok);
     totalUsage = addUsage(totalUsage, {
       inputTokens: inTok,
       outputTokens: outTok,
@@ -1297,7 +1297,7 @@ async function runOpenAiCompatible(
     const tickCost =
       typeof data.usage?.cost_in_usd_ticks === "number" && data.usage.cost_in_usd_ticks > 0
         ? data.usage.cost_in_usd_ticks / 1e10
-        : estimateCostUsd(model, Math.max(0, inTok - cachedTok) + Math.round(cachedTok * 0.25), outTok);
+        : estimateCostUsd(model, effectiveInputTokens(model, "xai", Math.max(0, inTok - cachedTok), cachedTok), outTok);
     totalUsage = addUsage(totalUsage, {
       inputTokens: inTok,
       outputTokens: outTok,
@@ -1581,7 +1581,7 @@ async function runGemini(
     const cachedTok = data.usageMetadata?.cachedContentTokenCount ?? 0;
     const thoughtsTok = data.usageMetadata?.thoughtsTokenCount ?? 0;
     const outTok = (data.usageMetadata?.candidatesTokenCount ?? 0) + thoughtsTok;
-    const effectiveIn = Math.max(0, inTok - cachedTok) + Math.round(cachedTok * 0.1);
+    const effectiveIn = effectiveInputTokens(model, "gemini", Math.max(0, inTok - cachedTok), cachedTok);
     totalUsage = addUsage(totalUsage, {
       inputTokens: inTok,
       outputTokens: outTok,

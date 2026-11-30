@@ -321,7 +321,7 @@ test("#9 executePeerReactions falls back to primary on malformed JSON and {} whi
       }
 
       calls.push({ provider: "openai", model });
-      if (model === "gpt-5-mini") {
+      if (model === "gpt-6.1-terra") {
         // Empty object {} from fast sibling (0 valid reactions)
         return makeOpenAiTextResponse("{}", 80, 10);
       }
@@ -344,7 +344,7 @@ test("#9 executePeerReactions falls back to primary on malformed JSON and {} whi
     );
     assert.deepEqual(
       calls.filter((c) => c.provider === "openai").map((c) => c.model),
-      ["gpt-5-mini", "gpt-6.2-sol"]
+      ["gpt-6.1-terra", "gpt-6.2-sol"]
     );
     assert.equal(round.reactions.length, 2);
     assert.equal(round.reactionErrors, undefined);
