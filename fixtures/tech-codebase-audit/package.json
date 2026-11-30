@@ -1,0 +1,13 @@
+{
+  "name": "ledger-gateway",
+  "version": "1.4.2",
+  "type": "module",
+  "private": true,
+  "description": "Prepaid credit ledger and PayCore settlement gateway",
+  "scripts": {
+    "build": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

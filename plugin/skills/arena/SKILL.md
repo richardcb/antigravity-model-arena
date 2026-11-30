@@ -1,0 +1,86 @@
+---
+name: arena
+description: "Race Claude, GPT, Grok, and native Gemini in parallel on a design, document, dataset folder, or technical task; run blinded cross-model reactions and cross-vendor rubric judging; pick a base, graft the best parts, and verify. Use for /arena, 'arena this', 'throw it in the arena', or multi-model panel comparisons."
+---
+
+# Model Arena (4-Lab Native Antigravity Workflow)
+
+Race **4 distinct model labs** — **Claude** (Anthropic), **GPT** (OpenAI), **Grok** (xAI), and **Gemini** (native Antigravity subagent) — on the exact same organic task, surface real disagreements via blinded cross-model reactions (`KEEP` / `EXPLORE` / `CHALLENGE` / `CORE` / `SHIFT`), score them with a blinded cross-vendor judge against a hidden rubric, pick a base, graft the best ideas by hand, and verify.
+
+Works for both **technical work** and **knowledge work** (local folders of PDFs, Word docs, spreadsheets, CSVs, JSON datasets, notes, or specs — no git required).
+
+Use `update_steps` at the start with the 6 phases:
+1. Frame task and hidden rubric
+2. Fan out across all 4 labs
+3. Run blinded peer reactions
+4. Run blinded cross-vendor judge
+5. Pick base and graft winners
+6. Verify final deliverable
+
+## Preflight
+
+If you are unsure whether API keys are set, call `arena_status` on the `arena_panel` MCP server first. If Anthropic, OpenAI, or xAI keys are missing, tell the user they can paste them securely into the **Keys & Models** tab of the Model Arena side pane (the LLM never sees saved keys) and offer to proceed with whichever providers are ready.
+
+## Phase A: Frame
+
+Every candidate gets the **exact same organic prompt**, so the prompt is the contract.
+
+1. **Choose the mode:**
+   - **`grounded`** (default for specs, strategy, architecture, memos, writing, or a small set of known files): pass `context_files` (relative to `workspace_path` or absolute) and/or `reference_text`. The server automatically extracts text from markdown, code, CSV, JSON, PDF, DOCX, and XLSX files.
+   - **`tools`** (for large local folders, multi-file datasets, quantitative CSV/Excel/JSON analysis, or repo exploration): pass `workspace_path`. Candidates get read-only folder/file/search tools plus a sandboxed Python runner (`WORKSPACE_DIR` read-only, `OUTPUT_DIR` isolated writable). Your source files are never touched.
+2. **Derive the hidden rubric (3–6 concrete gradeable criteria):**
+   - Tailor criteria to *this* task (e.g., correctness of calculations, invariant preservation, clarity of recommendation, handling of edge cases, evidence grounding).
+   - **Strict blinding rule:** NEVER include the rubric, or words like `arena`, `eval`, `judge`, `rubric`, `candidate`, or `other models`, in `task` or anything candidates see. Write `task` in the user's natural first-person voice.
+3. **Call `arena_create_run`** on `arena_panel` with `title`, `task`, `rubric`, `mode`, `workspace_path`, `context_files`, `reference_text`, `include_native_gemini: true`, and `run_reactions: true`.
+   - Note the returned `run_id` and the reserved native Gemini seat's isolated `outputDir`.
+
+## Phase B: Fan out (TRUE 4-Lab Parallelism)
+
+Check the `arena_create_run` output:
+
+- **Path 1 — All 4 labs are API-backed (`GEMINI_API_KEY` configured, zero Antigravity subagent quota!):**
+  1. Call `arena_run_pipeline(run_id=..., wait_seconds=15)` AND `arena_open(run_id=...)` in parallel. This runs **Candidates → Blinded Peer Reactions → Blinded Cross-Vendor Judge** automatically in the background while the side pane auto-refreshes live for free.
+  2. If `arena_run_pipeline` returns `Action: wait_timer`, do **NOT** poll in a tight loop! Schedule a **single** one-shot `schedule` timer (`DurationSeconds: 90` for `grounded`, `180` for `tools`) with `Prompt: "Check completed Arena run <run_id>"` and end your turn — zero Antigravity quota burned while waiting!
+  3. When woken, call `arena_get_run(run_id=...)` (if still running, schedule one shorter follow-up timer).
+
+- **Path 2 — Native Gemini fallback (no `GEMINI_API_KEY` set):**
+  In a **single turn**, launch BOTH in parallel:
+  1. Call `arena_run_candidates(run_id=..., wait_seconds=35)` on `arena_panel` — runs Anthropic, OpenAI, and xAI in parallel in the background.
+  2. Call `invoke_subagent` (`TypeName: "self"` if `mode == "tools"`, or `"research"` for `grounded`; `Model: "pro"` or `"inherit"`, `Role: "Independent Analyst"`) with the exact same organic `task`, read-only workspace rule, isolated `outputDir`, and `## Alternatives Considered` requirement (zero mention of arena/rubric!).
+  3. When the native Gemini subagent returns, call `arena_submit_candidate(run_id=..., response=...)`, then if API seats are still running wait with a `schedule` timer (`60s`) before running Phase C (`arena_run_reactions` → `arena_run_judge`).
+
+If any single provider drops out or fails, proceed with the remaining seats and note the dropout clearly.
+
+## Phase C: Blinded Peer Reactions + Cross-Vendor Judge
+
+1. **Peer Reactions (mumo mechanic):** Call `arena_run_reactions(run_id=...)`. Each model reads the other candidates under blinded labels (`Candidate A–D`) and emits `KEEP` / `EXPLORE` / `CHALLENGE` / `CORE` / `SHIFT` reactions on verbatim quotes, grouped into **Contested → Open → Pivotal → Kept**.
+   - Emphasize `Contested` (`CHALLENGE`) and `Open` (`EXPLORE`) claims — never treat `KEEP` count as a vote.
+2. **Cross-Vendor Judge (pstack mechanic):** Call `arena_run_judge(run_id=...)`. A non-Gemini judge (Anthropic or OpenAI, never Gemini since you are coordinating on Gemini) scores `Candidate A–D` criterion-by-criterion against the hidden rubric and recommends a base + top grafts.
+3. Call `arena_open(run_id=...)` to open/update the **Model Arena side pane** with the blinded scorecard, claim map, and candidate tabs.
+
+## Phase D: Pick a Base
+
+Call `arena_get_run(run_id=...)` (defaults to **summary-first** to keep coordinator context lean and protect your Antigravity quota).
+- Review the blinded scorecard, Claim Map (`Contested` / `Open` / `Pivotal` / `Kept`), and Cross-Vendor Judge verdict first.
+- When you are ready to pick and graft, read the specific `response.md` files from each candidate's isolated `outputDir` (or pass `include_full_responses: true` only when needed) so you inspect candidates end-to-end without bloating earlier turns.
+- Compare your independent rubric scores with the cross-judge's verdict. Agreement confirms the pick; disagreement signals bias or rubric ambiguity — surface both rationales explicitly.
+- If the user wants to inspect the side pane first (they can stay in Blind Mode and click **Synthesize Base + Grafts** or **Run Round 2** directly from the pane!), pause and present the concise scorecard + top contested claims, OR if the user asked you to complete end-to-end, proceed directly to Phase E.
+
+> **Quota hygiene:** When all 4 API keys (including `GEMINI_API_KEY`) are configured, prefer Path 1 (`arena_run_pipeline` + one `schedule` timer + summary-first `arena_get_run`) and avoid running heavy Arenas at the tail end of very long conversations without `/compact` first.
+
+## Phase E: Graft
+
+- Walk each losing candidate once more for **1–2 genuinely strong ideas** (or dataset findings/edge cases caught in `Contested`/`Pivotal` reactions).
+- Fold grafts in **by hand** under one coherent mental model — never mechanically stitch sections together.
+- If candidates strongly converged, note the consensus and ship cleanly without unnecessary grafting.
+- If candidates wildly diverged because the prompt was under-specified, say so and offer to reframe or run Round 2 via `arena_append_round` with typed steering `snippets`.
+
+## Phase F: Verify & Report
+
+Verify the final synthesized artifact against reality (run tests for code, verify numbers/citations against source datasets for knowledge work).
+
+Report concisely:
+- Selected base (and why) + Cross-judge verdict (agreement or divergence)
+- Top contested / pivotal claims from cross-model reactions
+- Each graft folded in (with source candidate) and key ideas rejected
+- Any dropouts, estimated API cost, and verification result

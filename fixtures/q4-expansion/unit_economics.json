@@ -1,0 +1,13 @@
+{
+  "fiscal_quarter": "Q3 2026 (Jul 1 - Sep 30, 2026)",
+  "q4_marketing_budget_usd": 400000,
+  "gross_margin_before_support_pct": 0.82,
+  "support_hourly_cost_usd": 85,
+  "chargeback_fee_usd": 25,
+  "notes": [
+    "Net contribution per paid invoice = (gross_usd * gross_margin_before_support_pct) - (support_hours * support_hourly_cost_usd) - cac_usd.",
+    "Refunded invoices produce $0 revenue but still incur support_hours * support_hourly_cost_usd and cac_usd.",
+    "Chargeback invoices produce $0 revenue and incur support_hours * support_hourly_cost_usd, cac_usd, plus chargeback_fee_usd.",
+    "Billing processor webhook v2 rolled out on 2026-09-01 for North America Enterprise accounts."
+  ]
+}

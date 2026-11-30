@@ -1,0 +1,12 @@
+{
+  "name": "arena",
+  "displayName": "Model Arena",
+  "version": "0.1.0",
+  "description": "Native multi-model Arena for Antigravity: race Claude, GPT, Grok, and Gemini in parallel on technical or knowledge-work folders, run blinded cross-model reactions and cross-vendor rubric judging, then pick a base and graft the best parts.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Arena this design across Claude, GPT, Grok, and Gemini",
+    "Run a Model Arena in tools mode on the datasets and docs in this folder",
+    "Open Model Arena settings to configure my API keys and models"
+  ]
+}

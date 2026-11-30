@@ -1,0 +1,416 @@
+[
+  {
+    "refund_id": "RF-801",
+    "order_id": "ORD-5001",
+    "currency": "USD",
+    "refund_amount_minor": 2159,
+    "status": "succeeded",
+    "reason": "shipping_adjustment",
+    "created_at": "2026-10-18T10:00:00Z"
+  },
+  {
+    "refund_id": "RF-802",
+    "order_id": "ORD-5001",
+    "currency": "USD",
+    "refund_amount_minor": 3599,
+    "status": "succeeded",
+    "reason": "partial_item_return",
+    "created_at": "2026-10-20T14:00:00Z"
+  },
+  {
+    "refund_id": "RF-803",
+    "order_id": "ORD-5002",
+    "currency": "USD",
+    "refund_amount_minor": 3458,
+    "status": "succeeded",
+    "reason": "shipping_adjustment",
+    "created_at": "2026-10-18T10:00:00Z"
+  },
+  {
+    "refund_id": "RF-804",
+    "order_id": "ORD-5002",
+    "currency": "USD",
+    "refund_amount_minor": 5764,
+    "status": "succeeded",
+    "reason": "partial_item_return",
+    "created_at": "2026-10-20T14:00:00Z"
+  },
+  {
+    "refund_id": "RF-805",
+    "order_id": "ORD-5003",
+    "currency": "USD",
+    "refund_amount_minor": 9722,
+    "status": "succeeded",
+    "reason": "shipping_adjustment",
+    "created_at": "2026-10-18T10:00:00Z"
+  },
+  {
+    "refund_id": "RF-806",
+    "order_id": "ORD-5003",
+    "currency": "USD",
+    "refund_amount_minor": 16204,
+    "status": "succeeded",
+    "reason": "partial_item_return",
+    "created_at": "2026-10-20T14:00:00Z"
+  },
+  {
+    "refund_id": "RF-807",
+    "order_id": "ORD-5004",
+    "currency": "USD",
+    "refund_amount_minor": 3720,
+    "status": "succeeded",
+    "reason": "shipping_adjustment",
+    "created_at": "2026-10-18T10:00:00Z"
+  },
+  {
+    "refund_id": "RF-808",
+    "order_id": "ORD-5004",
+    "currency": "USD",
+    "refund_amount_minor": 6200,
+    "status": "succeeded",
+    "reason": "partial_item_return",
+    "created_at": "2026-10-20T14:00:00Z"
+  },
+  {
+    "refund_id": "RF-809",
+    "order_id": "ORD-5005",
+    "currency": "USD",
+    "refund_amount_minor": 20827,
+    "status": "succeeded",
+    "reason": "shipping_adjustment",
+    "created_at": "2026-10-18T10:00:00Z"
+  },
+  {
+    "refund_id": "RF-810",
+    "order_id": "ORD-5005",
+    "currency": "USD",
+    "refund_amount_minor": 34713,
+    "status": "succeeded",
+    "reason": "partial_item_return",
+    "created_at": "2026-10-20T14:00:00Z"
+  },
+  {
+    "refund_id": "RF-811",
+    "order_id": "ORD-5066",
+    "currency": "EUR",
+    "refund_amount_minor": 3443,
+    "status": "succeeded",
+    "reason": "shipping_adjustment",
+    "created_at": "2026-10-19T11:00:00Z"
+  },
+  {
+    "refund_id": "RF-812",
+    "order_id": "ORD-5066",
+    "currency": "EUR",
+    "refund_amount_minor": 6886,
+    "status": "succeeded",
+    "reason": "partial_item_return",
+    "created_at": "2026-10-22T15:00:00Z"
+  },
+  {
+    "refund_id": "RF-813",
+    "order_id": "ORD-5066",
+    "currency": "EUR",
+    "refund_amount_minor": 1721,
+    "status": "succeeded",
+    "reason": "goodwill_credit",
+    "created_at": "2026-10-24T09:00:00Z"
+  },
+  {
+    "refund_id": "RF-814",
+    "order_id": "ORD-5067",
+    "currency": "EUR",
+    "refund_amount_minor": 9789,
+    "status": "succeeded",
+    "reason": "shipping_adjustment",
+    "created_at": "2026-10-19T11:00:00Z"
+  },
+  {
+    "refund_id": "RF-815",
+    "order_id": "ORD-5067",
+    "currency": "EUR",
+    "refund_amount_minor": 19579,
+    "status": "succeeded",
+    "reason": "partial_item_return",
+    "created_at": "2026-10-22T15:00:00Z"
+  },
+  {
+    "refund_id": "RF-816",
+    "order_id": "ORD-5067",
+    "currency": "EUR",
+    "refund_amount_minor": 4894,
+    "status": "succeeded",
+    "reason": "goodwill_credit",
+    "created_at": "2026-10-24T09:00:00Z"
+  },
+  {
+    "refund_id": "RF-817",
+    "order_id": "ORD-5068",
+    "currency": "EUR",
+    "refund_amount_minor": 1633,
+    "status": "succeeded",
+    "reason": "shipping_adjustment",
+    "created_at": "2026-10-19T11:00:00Z"
+  },
+  {
+    "refund_id": "RF-818",
+    "order_id": "ORD-5068",
+    "currency": "EUR",
+    "refund_amount_minor": 3266,
+    "status": "succeeded",
+    "reason": "partial_item_return",
+    "created_at": "2026-10-22T15:00:00Z"
+  },
+  {
+    "refund_id": "RF-819",
+    "order_id": "ORD-5068",
+    "currency": "EUR",
+    "refund_amount_minor": 816,
+    "status": "succeeded",
+    "reason": "goodwill_credit",
+    "created_at": "2026-10-24T09:00:00Z"
+  },
+  {
+    "refund_id": "RF-820",
+    "order_id": "ORD-5141",
+    "currency": "JPY",
+    "refund_amount_minor": 50100,
+    "status": "succeeded",
+    "reason": "partial_item_return",
+    "created_at": "2026-10-21T08:00:00Z"
+  },
+  {
+    "refund_id": "RF-821",
+    "order_id": "ORD-5141",
+    "currency": "JPY",
+    "refund_amount_minor": 1500,
+    "status": "succeeded",
+    "reason": "shipping_adjustment",
+    "created_at": "2026-10-22T09:00:00Z"
+  },
+  {
+    "refund_id": "RF-822",
+    "order_id": "ORD-5142",
+    "currency": "JPY",
+    "refund_amount_minor": 36000,
+    "status": "succeeded",
+    "reason": "partial_item_return",
+    "created_at": "2026-10-21T08:00:00Z"
+  },
+  {
+    "refund_id": "RF-823",
+    "order_id": "ORD-5142",
+    "currency": "JPY",
+    "refund_amount_minor": 1500,
+    "status": "succeeded",
+    "reason": "shipping_adjustment",
+    "created_at": "2026-10-22T09:00:00Z"
+  },
+  {
+    "refund_id": "RF-824",
+    "order_id": "ORD-5006",
+    "currency": "USD",
+    "refund_amount_minor": 11242,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-825",
+    "order_id": "ORD-5007",
+    "currency": "USD",
+    "refund_amount_minor": 30737,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-826",
+    "order_id": "ORD-5008",
+    "currency": "USD",
+    "refund_amount_minor": 37611,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-827",
+    "order_id": "ORD-5009",
+    "currency": "USD",
+    "refund_amount_minor": 2796,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-828",
+    "order_id": "ORD-5010",
+    "currency": "USD",
+    "refund_amount_minor": 34174,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-829",
+    "order_id": "ORD-5069",
+    "currency": "EUR",
+    "refund_amount_minor": 14826,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-830",
+    "order_id": "ORD-5070",
+    "currency": "EUR",
+    "refund_amount_minor": 35627,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-831",
+    "order_id": "ORD-5071",
+    "currency": "EUR",
+    "refund_amount_minor": 5812,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-832",
+    "order_id": "ORD-5111",
+    "currency": "GBP",
+    "refund_amount_minor": 30624,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-833",
+    "order_id": "ORD-5112",
+    "currency": "GBP",
+    "refund_amount_minor": 10493,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-834",
+    "order_id": "ORD-5113",
+    "currency": "GBP",
+    "refund_amount_minor": 10919,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-835",
+    "order_id": "ORD-5114",
+    "currency": "GBP",
+    "refund_amount_minor": 19203,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-836",
+    "order_id": "ORD-5143",
+    "currency": "JPY",
+    "refund_amount_minor": 58300,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-837",
+    "order_id": "ORD-5144",
+    "currency": "JPY",
+    "refund_amount_minor": 46700,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-838",
+    "order_id": "ORD-5145",
+    "currency": "JPY",
+    "refund_amount_minor": 47100,
+    "status": "succeeded",
+    "reason": "customer_return",
+    "created_at": "2026-10-26T12:00:00Z"
+  },
+  {
+    "refund_id": "RF-839",
+    "order_id": "ORD-5011",
+    "currency": "USD",
+    "refund_amount_minor": 27292,
+    "status": "failed",
+    "reason": "bank_declined_reversal",
+    "created_at": "2026-10-28T16:00:00Z"
+  },
+  {
+    "refund_id": "RF-840",
+    "order_id": "ORD-5012",
+    "currency": "USD",
+    "refund_amount_minor": 25475,
+    "status": "failed",
+    "reason": "bank_declined_reversal",
+    "created_at": "2026-10-28T16:00:00Z"
+  },
+  {
+    "refund_id": "RF-841",
+    "order_id": "ORD-5013",
+    "currency": "USD",
+    "refund_amount_minor": 53254,
+    "status": "failed",
+    "reason": "bank_declined_reversal",
+    "created_at": "2026-10-28T16:00:00Z"
+  },
+  {
+    "refund_id": "RF-842",
+    "order_id": "ORD-5014",
+    "currency": "USD",
+    "refund_amount_minor": 44479,
+    "status": "failed",
+    "reason": "bank_declined_reversal",
+    "created_at": "2026-10-28T16:00:00Z"
+  },
+  {
+    "refund_id": "RF-843",
+    "order_id": "ORD-5115",
+    "currency": "GBP",
+    "refund_amount_minor": 22657,
+    "status": "failed",
+    "reason": "bank_declined_reversal",
+    "created_at": "2026-10-28T16:00:00Z"
+  },
+  {
+    "refund_id": "RF-844",
+    "order_id": "ORD-5116",
+    "currency": "GBP",
+    "refund_amount_minor": 11923,
+    "status": "failed",
+    "reason": "bank_declined_reversal",
+    "created_at": "2026-10-28T16:00:00Z"
+  },
+  {
+    "refund_id": "RF-845",
+    "order_id": "ORD-5146",
+    "currency": "JPY",
+    "refund_amount_minor": 103600,
+    "status": "failed",
+    "reason": "bank_declined_reversal",
+    "created_at": "2026-10-28T16:00:00Z"
+  },
+  {
+    "refund_id": "RF-846",
+    "order_id": "ORD-5147",
+    "currency": "JPY",
+    "refund_amount_minor": 55700,
+    "status": "failed",
+    "reason": "bank_declined_reversal",
+    "created_at": "2026-10-28T16:00:00Z"
+  }
+]

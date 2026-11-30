@@ -1,0 +1,224 @@
+export type ProviderId = "anthropic" | "openai" | "xai" | "gemini" | "gemini-native";
+
+export type ApiProviderId = "anthropic" | "openai" | "xai" | "gemini";
+
+export type ArenaMode = "grounded" | "tools";
+
+export type ReactionType = "KEEP" | "EXPLORE" | "CHALLENGE" | "CORE" | "SHIFT";
+
+export type ClaimGroupBucket = "Contested" | "Open" | "Pivotal" | "Kept";
+
+export type ReasoningEffort = "none" | "low" | "medium" | "high";
+
+export interface ProviderConfig {
+  model: string;
+  effort: ReasoningEffort;
+  enabled: boolean;
+  maxTokens?: number;
+  temperature?: number;
+}
+
+export interface ArenaConfig {
+  providers: Record<ApiProviderId, ProviderConfig>;
+  includeNativeGemini: boolean;
+  defaultJudgeProvider: ApiProviderId;
+  defaultMode: ArenaMode;
+  defaultRunReactions: boolean;
+  maxToolTurns: number;
+  pythonTimeoutMs: number;
+  blindByDefault: boolean;
+}
+
+export interface ProviderStatus {
+  provider: ProviderId;
+  configured: boolean;
+  source: "env" | "dotenv" | "native" | "missing";
+  model: string;
+  effort?: ReasoningEffort;
+  enabled: boolean;
+}
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface CandidateArtifact {
+  filename: string;
+  absolutePath: string;
+  bytes: number;
+}
+
+export interface ToolTraceEntry {
+  turn: number;
+  tool: string;
+  argsSummary: string;
+  ok: boolean;
+  durationMs: number;
+  error?: string;
+  compacted?: boolean;
+  rawOutputChars?: number;
+  omittedChars?: number;
+}
+
+export interface TurnMetric {
+  turn: number;
+  effort: string;
+  latencyMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreateTokens?: number;
+  toolCalls: number;
+  toolsDisabled: boolean;
+  stopReason?: string;
+}
+
+export interface CandidateResult {
+  /** Blinded label shown to peers, judge, and UI in blind mode (e.g., "Candidate A") */
+  label: string;
+  /** Randomized order index (0..N-1) */
+  order: number;
+  provider: ProviderId;
+  model: string;
+  status: "pending" | "running" | "completed" | "failed";
+  /** Isolated output directory for this candidate */
+  outputDir: string;
+  /** Main deliverable text / markdown */
+  response: string;
+  /** Short rationale naming alternatives considered & rejected */
+  rationale: string;
+  artifacts: CandidateArtifact[];
+  toolTrace: ToolTraceEntry[];
+  turnMetrics?: TurnMetric[];
+  stopReason?: string;
+  usage: TokenUsage;
+  durationMs: number;
+  startedAt?: string;
+  completedAt?: string;
+  finishOrder?: number;
+  error?: string;
+}
+
+export interface PeerReaction {
+  id: string;
+  fromLabel: string;
+  targetLabel: string;
+  type: ReactionType;
+  quote: string;
+  comment: string;
+}
+
+export interface ClaimMapEntry {
+  id: string;
+  bucket: ClaimGroupBucket;
+  strongestReaction: ReactionType;
+  originatorLabel: string;
+  quote: string;
+  reactions: Array<{
+    fromLabel: string;
+    type: ReactionType;
+    comment: string;
+  }>;
+}
+
+export interface RubricCriterion {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface JudgeCandidateScore {
+  label: string;
+  scores: Record<string, number>; // criterionId -> 1..5
+  totalScore: number;
+  strengths: string[];
+  weaknesses: string[];
+}
+
+export interface JudgeGraftSuggestion {
+  fromLabel: string;
+  idea: string;
+  why: string;
+}
+
+export interface JudgeVerdict {
+  judgeProvider: ProviderId;
+  judgeModel: string;
+  recommendedBaseLabel: string;
+  baseOverrideDisqualifier?: string;
+  summary: string;
+  convergenceNote: string;
+  candidateScores: JudgeCandidateScore[];
+  suggestedGrafts: JudgeGraftSuggestion[];
+  usage: TokenUsage;
+  durationMs: number;
+  createdAt: string;
+}
+
+export interface SteeringSnippet {
+  type: ReactionType;
+  targetLabel: string;
+  quote: string;
+  comment?: string;
+}
+
+export interface ArenaRound {
+  roundIndex: number;
+  prompt: string;
+  steeringSnippets: SteeringSnippet[];
+  createdAt: string;
+  raceStartedAt?: string;
+  candidates: CandidateResult[];
+  reactions: PeerReaction[];
+  claimMap: ClaimMapEntry[];
+  judgeVerdict: JudgeVerdict | null;
+  reactionUsage: TokenUsage;
+  reactionDurationMs?: number;
+  reactionErrors?: Record<string, string>;
+}
+
+export interface GroundingFileInfo {
+  relativePath: string;
+  absolutePath: string;
+  bytes: number;
+  kind: "text" | "csv" | "pdf" | "docx" | "xlsx" | "json" | "other";
+  truncated: boolean;
+}
+
+export interface ArenaRun {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  mode: ArenaMode;
+  workspacePath: string | null;
+  contextFiles: GroundingFileInfo[];
+  referenceText: string;
+  rubric: RubricCriterion[];
+  includeNativeGemini: boolean;
+  runReactions: boolean;
+  judgeProvider: ApiProviderId;
+  /** Whether user has revealed true model names in the UI for this run */
+  revealed: boolean;
+  status: "framing" | "running_candidates" | "awaiting_native_gemini" | "running_reactions" | "running_judge" | "ready" | "error";
+  rounds: ArenaRound[];
+  totalEstimatedCostUsd: number;
+}
+
+export interface RunSummary {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  mode: ArenaMode;
+  status: ArenaRun["status"];
+  roundCount: number;
+  candidateCount: number;
+  completedCandidates: number;
+  hasJudge: boolean;
+  hasReactions: boolean;
+  totalEstimatedCostUsd: number;
+}

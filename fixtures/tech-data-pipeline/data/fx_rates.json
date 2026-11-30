@@ -1,0 +1,10 @@
+{
+  "effective_month": "2026-10",
+  "base_currency": "USD",
+  "rates": [
+    { "currency": "USD", "usd_per_unit": 1.0, "minor_unit_exponent": 2 },
+    { "currency": "EUR", "usd_per_unit": 1.08, "minor_unit_exponent": 2 },
+    { "currency": "GBP", "usd_per_unit": 1.27, "minor_unit_exponent": 2 },
+    { "currency": "JPY", "usd_per_unit": 0.0065, "minor_unit_exponent": 0 }
+  ]
+}
