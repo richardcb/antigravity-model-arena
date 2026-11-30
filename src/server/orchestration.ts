@@ -731,19 +731,32 @@ async function runApiCandidates(opts: {
         candidate.turnMetrics = res.turnMetrics;
         candidate.stopReason = res.stopReason;
         candidate.durationMs = res.durationMs;
+        candidate.fallbackFrom = res.fallbackFrom;
+
+        // A streamed answer interrupted by the user's cancel comes back as partial
+        // text; a cancelled seat is cancelled, not a short answer to review.
+        if (res.partial && cancelSignal.aborted) {
+          throw new Error("Cancelled.");
+        }
 
         // An empty answer is a failed seat, not a completed one: it must not be
         // handed to reviewers or counted toward "N seats completed".
         if (!res.text.trim()) {
           throw new Error(
-            `The model returned an empty answer${res.stopReason ? ` (stop reason: ${res.stopReason})` : ""}.`
+            res.finishReason === "blocked"
+              ? "The provider's safety system blocked this answer."
+              : `The model returned an empty answer${res.stopReason ? ` (stop reason: ${res.stopReason})` : ""}.`
           );
         }
 
         const { response, rationale } = splitResponseAndRationale(res.text);
         candidate.response = response;
         candidate.rationale = rationale;
-        candidate.truncated = isTruncatedStopReason(res.stopReason) ? true : undefined;
+        // Cut off at the output limit, or (streamed) at the seat deadline with the text so far kept.
+        candidate.truncated =
+          res.finishReason === "length" || res.partial === true || isTruncatedStopReason(res.stopReason)
+            ? true
+            : undefined;
         candidate.completedAt = new Date().toISOString();
         candidate.status = "completed";
         candidate.error = undefined;
@@ -1625,9 +1638,12 @@ export function executeFullPipeline(opts: {
   if (!probe) return Promise.reject(new Error(`Run not found: ${opts.runId}`));
   const roundIdx = opts.roundIndex ?? probe.rounds.length - 1;
   return runStageOnce(opts.runId, roundIdx, "pipeline", async () => {
+    const cancelSignal = getRunAbortSignal(opts.runId);
     let run = await executeApiCandidates({ ...opts, roundIndex: roundIdx });
     const round = run.rounds[roundIdx];
     if (!round) return run;
+    // The user stopped the run: do not go on to spend on reviews.
+    if (cancelSignal.aborted) return run;
     // A reserved native Gemini seat has not answered yet: reviewing now would leave it out.
     if (round.candidates.some((c) => c.provider === "gemini-native" && c.status !== "completed")) return run;
     if (countUsable(round) < 2) return run;
@@ -1636,6 +1652,7 @@ export function executeFullPipeline(opts: {
     if (run.runReactions && round.reactions.length === 0) {
       run = await executePeerReactions({ dataDir: opts.dataDir, store: opts.store, runId: opts.runId, roundIndex: roundIdx });
     }
+    if (cancelSignal.aborted) return run;
     if (!run.rounds[roundIdx]?.judgeVerdict) {
       run = await executeCrossJudge({ dataDir: opts.dataDir, store: opts.store, runId: opts.runId, roundIndex: roundIdx });
     }

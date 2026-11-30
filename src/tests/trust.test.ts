@@ -7,6 +7,7 @@ import { saveApiKeys, saveConfig, loadConfig } from "../server/config.js";
 import {
   appendArenaRound,
   buildCandidatePrompts,
+  cancelRun,
   createArenaRun,
   executeApiCandidates,
   executeCrossJudge,
@@ -578,6 +579,54 @@ test("appendArenaRound resolves claim ids to snippets server-side and reports un
     assert.deepEqual(unknownClaimIds, ["claim_99"]);
     assert.deepEqual(next.rounds[1].steeringSnippets, [{ type: "CHALLENGE", targetLabel: b, quote: "Answer from" }]);
   } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("cancelling during the pipeline stops it before any review call is made", async () => {
+  const dataDir = mkTmp("trust-cancel-pipeline-");
+  const store = new RunStore(dataDir);
+  saveApiKeys(dataDir, { anthropic: "sk-ant-mock", openai: "sk-oai-mock", xai: "sk-xai-mock" });
+  const { run } = await createArenaRun({
+    dataDir,
+    store,
+    title: "Cancel pipeline",
+    task: "Recommend a database.",
+    rubric: [{ name: "A", description: "a" }, { name: "B", description: "b" }],
+    providers: ["anthropic", "openai", "xai"],
+    includeNativeGemini: false,
+    runReactions: true,
+  });
+  const orig = globalThis.fetch;
+  let anthropicCalls = 0;
+  let openaiCalls = 0;
+  globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+    const href = String(url);
+    if (href.includes("api.anthropic.com")) {
+      anthropicCalls++;
+      return Promise.resolve(jsonResponse(anthropicText("Use Postgres.")));
+    }
+    if (href.includes("api.openai.com")) {
+      openaiCalls++;
+      return Promise.resolve(jsonResponse(openaiText("Use CockroachDB.")));
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+    });
+  }) as typeof fetch;
+  try {
+    const pipeline = executeFullPipeline({ dataDir, store, runId: run.id });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(cancelRun(run.id), { cancelled: true });
+    const updated = await pipeline;
+    const round = updated.rounds[0];
+    assert.equal(round.candidates.find((c) => c.provider === "xai")?.error, "Cancelled.");
+    assert.equal(round.candidates.filter((c) => c.status === "completed").length, 2);
+    assert.equal(round.reactions.length, 0, "no reviews after a cancel");
+    assert.equal(round.judgeVerdict, null);
+    assert.deepEqual({ anthropicCalls, openaiCalls }, { anthropicCalls: 1, openaiCalls: 1 });
+  } finally {
+    globalThis.fetch = orig;
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

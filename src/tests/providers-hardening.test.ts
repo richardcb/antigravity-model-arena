@@ -11,6 +11,7 @@ import {
   makeFetchSignal,
   parseProviderJson,
   pickBestFallbackModel,
+  resetStreamingStateForTests,
   runProviderCompletion,
   toAnthropicTools,
 } from "../server/providers.js";
@@ -207,9 +208,14 @@ test("#2 capProviderToolOutput preserves head, tail, and explicit omission marke
   }
 });
 
-test("#6 404 model fallback excludes failed req.model (even when top preference) and succeeds on next model", async () => {
+test("#6 404 model fallback excludes failed req.model (even when top preference) and succeeds on a same-tier model", async () => {
+  // Updated for the same-tier fallback rule: a missing Opus never becomes a Sonnet (or vice versa).
   assert.equal(
     pickBestFallbackModel("anthropic", ["claude-opus-5-5", "claude-sonnet-5-5"], "CLAUDE-OPUS-5-5"),
+    null
+  );
+  assert.equal(
+    pickBestFallbackModel("anthropic", ["claude-opus-5-5", "claude-sonnet-5-5"], "CLAUDE-SONNET-5"),
     "claude-sonnet-5-5"
   );
   assert.equal(pickBestFallbackModel("anthropic", ["claude-opus-5-5"], "claude-opus-5-5"), null);
@@ -231,7 +237,7 @@ test("#6 404 model fallback excludes failed req.model (even when top preference)
       }
       const parsed = JSON.parse(String(init?.body ?? "{}")) as { model: string };
       seenModels.push(parsed.model);
-      if (parsed.model === "claude-opus-5-5") {
+      if (parsed.model === "claude-sonnet-5") {
         return new Response(
           JSON.stringify({ error: { type: "not_found_error", message: "model_not_found" } }),
           { status: 404, headers: { "Content-Type": "application/json" } }
@@ -249,7 +255,7 @@ test("#6 404 model fallback excludes failed req.model (even when top preference)
     const res = await runProviderCompletion({
       dataDir,
       provider: "anthropic",
-      model: "claude-opus-5-5",
+      model: "claude-sonnet-5",
       effort: "low",
       systemPrompt: "sys",
       userPrompt: "hi",
@@ -257,8 +263,9 @@ test("#6 404 model fallback excludes failed req.model (even when top preference)
     });
 
     assert.equal(res.modelUsed, "claude-sonnet-5-5");
+    assert.equal(res.fallbackFrom, "claude-sonnet-5");
     assert.equal(res.text, "Recovered via fallback model.");
-    assert.deepEqual(seenModels, ["claude-opus-5-5", "claude-sonnet-5-5"]);
+    assert.deepEqual(seenModels, ["claude-sonnet-5", "claude-sonnet-5-5"]);
   } finally {
     globalThis.fetch = origFetch;
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -827,14 +834,32 @@ test("#16 fetchWithTransientRetry does not retry undici HeadersTimeoutError/Body
 });
 
 test("#17 runAnthropic bumps max_tokens to 32768 on high-effort grounded synthesis while preserving smaller caps", async () => {
+  // Updated for streaming: the 32,768 bump applies to the streamed request; on the
+  // non-streaming path (kill switch / fallback) it is capped at 20,000 so the
+  // single request can finish inside its 240 s timeout.
   const dataDir = mkTmp("arena-ant-maxtok-");
   const origFetch = globalThis.fetch;
+  const origKill = process.env.ARENA_DISABLE_STREAMING;
   try {
+    resetStreamingStateForTests();
+    delete process.env.ARENA_DISABLE_STREAMING;
     saveApiKeys(dataDir, { anthropic: "sk-ant-mock" });
     const seenMaxTokens: number[] = [];
+    const seenStream: boolean[] = [];
     globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { max_tokens: number };
+      const body = JSON.parse(String(init?.body ?? "{}")) as { max_tokens: number; stream?: boolean };
       seenMaxTokens.push(body.max_tokens);
+      seenStream.push(body.stream === true);
+      if (body.stream) {
+        const sse = [
+          `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`,
+          `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } })}\n\n`,
+          `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } })}\n\n`,
+          `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+        ].join("");
+        return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
       return new Response(
         JSON.stringify({
           content: [{ type: "text", text: "ok" }],
@@ -866,8 +891,23 @@ test("#17 runAnthropic bumps max_tokens to 32768 on high-effort grounded synthes
       toolsEnabled: false,
     });
 
-    assert.deepEqual(seenMaxTokens, [32768, 4096]);
+    process.env.ARENA_DISABLE_STREAMING = "1";
+    await runProviderCompletion({
+      dataDir,
+      provider: "anthropic",
+      model: "claude-opus-5-5",
+      effort: "high",
+      maxTokens: 24576,
+      systemPrompt: "sys",
+      userPrompt: "grounded review, streaming off",
+      toolsEnabled: false,
+    });
+
+    assert.deepEqual(seenMaxTokens, [32768, 4096, 20000]);
+    assert.deepEqual(seenStream, [true, true, false]);
   } finally {
+    if (origKill === undefined) delete process.env.ARENA_DISABLE_STREAMING;
+    else process.env.ARENA_DISABLE_STREAMING = origKill;
     globalThis.fetch = origFetch;
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

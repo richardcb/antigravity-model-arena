@@ -10,6 +10,17 @@ export type ClaimGroupBucket = "Contested" | "Open" | "Pivotal" | "Kept";
 
 export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
+/**
+ * Provider-neutral reason a model turn ended (the raw vendor value stays in `stopReason`):
+ * - "stop": finished normally
+ * - "length": cut off at the output-token limit (or, with `partial`, cut off by a deadline/cancel)
+ * - "tool_use": the turn ended to call tools
+ * - "blocked": refused or filtered by the vendor's safety systems
+ * - "malformed": the vendor reported a malformed tool call
+ * - "other": anything else
+ */
+export type FinishReason = "stop" | "length" | "tool_use" | "blocked" | "malformed" | "other";
+
 export interface ProviderConfig {
   model: string;
   effort: ReasoningEffort;
@@ -86,6 +97,14 @@ export interface TurnMetric {
   toolCalls: number;
   toolsDisabled: boolean;
   stopReason?: string;
+  /** Normalised finish reason for this turn. */
+  finishReason?: FinishReason;
+  /** True when this turn's answer arrived over a streaming (SSE) response. */
+  streamed?: boolean;
+  /** True when a deadline or cancel cut this streamed turn short (text kept). */
+  partial?: boolean;
+  /** True when some token counts for this turn were estimated from text length. */
+  usageEstimated?: boolean;
 }
 
 export interface CandidateResult {
@@ -108,6 +127,11 @@ export interface CandidateResult {
   stopReason?: string;
   /** True when the answer was cut off at the model's output-token limit. */
   truncated?: boolean;
+  /**
+   * Set when the configured model did not exist and a same-tier model answered
+   * instead: the model id that was asked for (`model` is the one that ran).
+   */
+  fallbackFrom?: string;
   usage: TokenUsage;
   durationMs: number;
   startedAt?: string;

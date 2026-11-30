@@ -132,7 +132,9 @@ function summarizeRunForModel(run: ArenaRun): string {
   if (latest) {
     lines.push("", "### Candidates");
     for (const c of latest.candidates) {
-      const identity = blind ? `${c.label} (blinded)` : `${c.label} (${c.provider}: ${c.model})`;
+      const identity = blind
+        ? `${c.label} (blinded)`
+        : `${c.label} (${c.provider}: ${c.model}${c.fallbackFrom ? `, substituted for unavailable ${c.fallbackFrom}` : ""})`;
       const truncNote = c.truncated ? " · [CUT OFF at the output limit: the answer is incomplete]" : "";
       const cost = blind ? "" : ` · $${c.usage.estimatedCostUsd.toFixed(4)}`;
       const extra = c.error
