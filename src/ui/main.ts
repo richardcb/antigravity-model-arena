@@ -29,12 +29,14 @@ import {
   type SettingsDraft,
   type ViewState,
 } from "../shared/ui-view.js";
+import { createMarkdownRenderer } from "../shared/ui-markdown.js";
 
 type UiState = ViewState;
 
 const state: UiState = createInitialViewState();
 
 const app = new App({ name: "Model Arena", version: "0.2.0" }, {});
+const markdownDeps = createMarkdownRenderer(window);
 
 // Tracks previous candidate statuses & costs so we trigger lock-in animations and cost roll-ups
 const prevCandidateStatus = new Map<string, CandidateResult["status"]>();
@@ -254,7 +256,7 @@ function render(force = false): boolean {
   }
 
   try {
-    root.innerHTML = renderApp(state, Date.now());
+    root.innerHTML = renderApp(state, Date.now(), markdownDeps);
     bindEvents();
   } catch (err) {
     // renderApp never throws, but event binding or a host quirk might: never leave the pane blank.
@@ -593,6 +595,32 @@ app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
+
+/**
+ * Links inside rendered model output never navigate the iframe: every click on an anchor
+ * is cancelled, and http(s) URLs are handed to the host's openLink (which may ask the user).
+ */
+async function openExternalLink(url: string) {
+  if (!/^https?:\/\//i.test(url)) return;
+  if (!state.canOpenLinks) {
+    showToast(`Link: ${url}`);
+    return;
+  }
+  try {
+    const res = await app.openLink({ url });
+    if ((res as { isError?: boolean } | undefined)?.isError) showToast(`The host declined to open ${url}`);
+  } catch (err) {
+    showToast(`Could not open link: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+document.addEventListener("click", (e) => {
+  const target = e.target as Element | null;
+  const anchor = target?.closest?.("a");
+  if (!anchor) return;
+  e.preventDefault();
+  void openExternalLink(anchor.getAttribute("href") ?? "");
+});
 
 const POLL_MS = 1800;
 

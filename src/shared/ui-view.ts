@@ -730,89 +730,21 @@ function rankBadgeMeta(rank: number | undefined, isJudge: boolean): { text: stri
   return { text: ordinal(rank), cls: rank === 1 ? "ok" : "info" };
 }
 
-// ── Lightweight Safe Markdown Renderer ───────────────────────────────
-export function formatInlineMd(raw: string): string {
-  let s = esc(raw);
-  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
-  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>");
-  return s;
-}
+/**
+ * Fallback "markdown" used when no DOM-backed renderer is supplied: plain escaped text,
+ * paragraphs on blank lines. The real renderer (marked + DOMPurify) lives in ui-markdown.ts.
+ */
+export const plainTextDeps: ViewDeps = {
+  markdown: (md: string) =>
+    toText(md)
+      .replace(/\r\n/g, "\n")
+      .split(/\n{2,}/)
+      .map((p) => `<p style="white-space:pre-wrap">${esc(p)}</p>`)
+      .join(""),
+  inline: (md: string) => esc(md),
+};
 
-export function renderMarkdown(md: string): string {
-  const lines = md.replace(/\r\n/g, "\n").split("\n");
-  const out: string[] = [];
-  let inCode = false;
-  let codeLines: string[] = [];
-  let listTag: "ul" | "ol" | null = null;
-
-  const closeList = () => {
-    if (listTag) {
-      out.push(`</${listTag}>`);
-      listTag = null;
-    }
-  };
-
-  for (const line of lines) {
-    if (line.trimStart().startsWith("```")) {
-      closeList();
-      if (!inCode) {
-        inCode = true;
-        codeLines = [];
-      } else {
-        out.push(`<pre><code>${esc(codeLines.join("\n"))}</code></pre>`);
-        inCode = false;
-      }
-      continue;
-    }
-    if (inCode) {
-      codeLines.push(line);
-      continue;
-    }
-    const trimmed = line.trim();
-    if (!trimmed) {
-      closeList();
-      continue;
-    }
-    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
-    if (hMatch) {
-      closeList();
-      const lvl = hMatch[1].length;
-      out.push(`<h${lvl}>${formatInlineMd(hMatch[2])}</h${lvl}>`);
-      continue;
-    }
-    const ulMatch = trimmed.match(/^[-*]\s+(.+)$/);
-    if (ulMatch) {
-      if (listTag !== "ul") {
-        closeList();
-        listTag = "ul";
-        out.push("<ul>");
-      }
-      out.push(`<li>${formatInlineMd(ulMatch[1])}</li>`);
-      continue;
-    }
-    const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
-    if (olMatch) {
-      if (listTag !== "ol") {
-        closeList();
-        listTag = "ol";
-        out.push("<ol>");
-      }
-      out.push(`<li>${formatInlineMd(olMatch[1])}</li>`);
-      continue;
-    }
-    closeList();
-    out.push(`<p>${formatInlineMd(trimmed)}</p>`);
-  }
-
-  if (inCode) {
-    out.push(`<pre><code>${esc(codeLines.join("\n"))}</code></pre>`);
-  }
-  closeList();
-  return out.join("");
-}
-
-export const defaultViewDeps: ViewDeps = { markdown: renderMarkdown, inline: formatInlineMd };
+export const defaultViewDeps: ViewDeps = plainTextDeps;
 
 // ── Render signature (skip identical re-renders) ─────────────────────
 export function computeSignature(state: ViewState, nowMs = 0): string {
