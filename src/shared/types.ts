@@ -100,6 +100,8 @@ export interface CandidateResult {
   toolTrace: ToolTraceEntry[];
   turnMetrics?: TurnMetric[];
   stopReason?: string;
+  /** True when the answer was cut off at the model's output-token limit. */
+  truncated?: boolean;
   usage: TokenUsage;
   durationMs: number;
   startedAt?: string;
@@ -184,6 +186,13 @@ export interface ArenaRound {
   reactionUsage: TokenUsage;
   reactionDurationMs?: number;
   reactionErrors?: Record<string, string>;
+  /** Why the judge produced no verdict on its last attempt (e.g. incomplete scores). */
+  judgeError?: string;
+  /**
+   * Spend on stage results that were later replaced (a re-run judge, or reviews
+   * invalidated by a re-run seat). Kept so the run total never under-reports.
+   */
+  discardedStageUsage?: TokenUsage;
 }
 
 export interface GroundingFileInfo {
@@ -209,7 +218,21 @@ export interface ArenaRun {
   judgeProvider: ApiProviderId;
   /** Whether user has revealed true model names in the UI for this run */
   revealed: boolean;
-  status: "framing" | "running_candidates" | "awaiting_native_gemini" | "running_reactions" | "running_judge" | "ready" | "error";
+  /**
+   * "error": fewer than two seats produced a usable answer, so nothing can be compared.
+   * "interrupted": the server stopped while a stage was running; re-run the stage to resume.
+   */
+  status:
+    | "framing"
+    | "running_candidates"
+    | "awaiting_native_gemini"
+    | "running_reactions"
+    | "running_judge"
+    | "ready"
+    | "error"
+    | "interrupted";
+  /** PID of the server process currently running a stage for this run, if any. */
+  activePid?: number;
   rounds: ArenaRound[];
   totalEstimatedCostUsd: number;
 }

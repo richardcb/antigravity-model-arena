@@ -387,7 +387,8 @@ test("v1.0 defaults: maxToolTurns=4, 24576 maxTokens, grounded+tools guidance, 1
     assert.ok(!rxBlock.includes("MARKER_20K"));
     assert.match(rxBlock, /\[clipped by harness at 16000 of \d+ chars/);
     // Candidate B (12,008 chars <= 16k) must NOT get a clipped notice
-    const rxSegments = rxBlock.split("\n\n---\n\n");
+    // Candidates are delimited by nonce-tagged blocks; split on the closing tags.
+    const rxSegments = rxBlock.split(/<\/response-[0-9a-f]+>/);
     assert.ok(rxSegments[0].includes("[clipped by harness"));
     assert.ok(!rxSegments[1].includes("[clipped by harness"));
 

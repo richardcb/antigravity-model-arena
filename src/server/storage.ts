@@ -134,6 +134,7 @@ export class RunStore {
       }
       total += round.reactionUsage?.estimatedCostUsd ?? 0;
       total += round.judgeVerdict?.usage?.estimatedCostUsd ?? 0;
+      total += round.discardedStageUsage?.estimatedCostUsd ?? 0;
     }
     return Math.round(total * 1_000_000) / 1_000_000;
   }
