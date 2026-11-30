@@ -36,47 +36,154 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   blindByDefault: true,
 };
 
+/** Date the price table below was collected from the vendors' public pricing pages. */
+export const PRICES_AS_OF = "2026-11-30";
+
+export interface ModelPrice {
+  /** Model ID (exact rows) or family prefix (prefix rows). */
+  model: string;
+  /** "exact" rows match the ID (optionally with a -YYYYMMDD snapshot suffix); "prefix" rows match any ID starting with `model`. */
+  match: "exact" | "prefix";
+  inputPerM: number;
+  outputPerM: number;
+  /** USD per 1M cached-input tokens, when the vendor publishes one. */
+  cachedInputPerM?: number;
+}
+
+/** Generic fallback for models not in the table. A guess: check `lookupModelPrice(m).known` before trusting it. */
+export const DEFAULT_PRICE = { inputPerM: 3, outputPerM: 15 } as const;
+
+/** Cached-input price as a fraction of the input price, used when a row has no cachedInputPerM. */
+export const DEFAULT_CACHED_INPUT_FACTOR = {
+  anthropic: 0.1,
+  openai: 0.1,
+  xai: 0.25,
+  gemini: 0.1,
+} as const;
+
+/** Anthropic prompt-cache write surcharge relative to base input price. */
+export const ANTHROPIC_CACHE_WRITE_FACTOR = 1.25;
+
+const exact = (model: string, inputPerM: number, outputPerM: number, cachedInputPerM?: number): ModelPrice => ({
+  model,
+  match: "exact",
+  inputPerM,
+  outputPerM,
+  ...(cachedInputPerM !== undefined ? { cachedInputPerM } : {}),
+});
+
 /**
- * Rough USD per 1M tokens for transparent local ledger estimates.
- * Matches longest prefix; unknown models fall back to a conservative mid-tier estimate.
+ * USD per 1M tokens, collected from vendor pricing pages (see PRICES_AS_OF).
+ * Lookup: longest matching row wins, so exact IDs beat family prefixes.
  */
-const PRICE_TABLE: Array<{ prefix: string; inputPerM: number; outputPerM: number }> = [
-  { prefix: "claude-opus-5", inputPerM: 4, outputPerM: 20 },
-  { prefix: "claude-opus-4", inputPerM: 15, outputPerM: 75 },
-  { prefix: "claude-fable", inputPerM: 8, outputPerM: 40 },
-  { prefix: "claude-sonnet-5", inputPerM: 2, outputPerM: 10 },
-  { prefix: "claude-sonnet", inputPerM: 3, outputPerM: 15 },
-  { prefix: "claude-haiku", inputPerM: 1, outputPerM: 5 },
-  { prefix: "gpt-6.2-astra", inputPerM: 8, outputPerM: 40 },
-  { prefix: "gpt-6.2-sol", inputPerM: 2, outputPerM: 10 },
-  { prefix: "gpt-6", inputPerM: 2, outputPerM: 10 },
-  { prefix: "gpt-5-mini", inputPerM: 0.25, outputPerM: 2 },
-  { prefix: "gpt-5-nano", inputPerM: 0.05, outputPerM: 0.4 },
-  { prefix: "gpt-5", inputPerM: 2.5, outputPerM: 15 },
-  { prefix: "gpt-4.1-mini", inputPerM: 0.4, outputPerM: 1.6 },
-  { prefix: "gpt-4.1", inputPerM: 2, outputPerM: 8 },
-  { prefix: "o3", inputPerM: 2, outputPerM: 8 },
-  { prefix: "o4-mini", inputPerM: 1.1, outputPerM: 4.4 },
-  { prefix: "grok-4.7", inputPerM: 2, outputPerM: 6 },
-  { prefix: "grok-4-fast", inputPerM: 0.5, outputPerM: 2 },
-  { prefix: "grok-4", inputPerM: 2, outputPerM: 6 },
-  { prefix: "grok-3-mini", inputPerM: 0.3, outputPerM: 0.5 },
-  { prefix: "grok-3", inputPerM: 3, outputPerM: 15 },
-  { prefix: "gemini-4-neon", inputPerM: 4, outputPerM: 20 },
-  { prefix: "gemini-4-carbon", inputPerM: 2, outputPerM: 10 },
-  { prefix: "gemini-4-argon", inputPerM: 1.5, outputPerM: 7.5 },
-  { prefix: "gemini-4-hydrogen", inputPerM: 1.5, outputPerM: 7.5 },
-  { prefix: "gemini-3.8-flash", inputPerM: 0.3, outputPerM: 2.5 },
-  { prefix: "gemini-2.5-pro", inputPerM: 1.25, outputPerM: 10 },
-  { prefix: "gemini-2.5-flash", inputPerM: 0.15, outputPerM: 0.6 },
+export const PRICE_TABLE: ModelPrice[] = [
+  // Anthropic
+  exact("claude-opus-5-5", 4, 20, 0.2),
+  exact("claude-opus-5", 5, 25),
+  exact("claude-fable-5-2", 8, 40, 0.2),
+  exact("claude-fable-5-1", 10, 50),
+  exact("claude-fable-5", 10, 50),
+  exact("claude-sonnet-5-5", 2, 10, 0.1),
+  // claude-haiku-5-5 is 0.50/2.50 above 100k prompt tokens; tiers are not modelled.
+  exact("claude-haiku-5-5", 0.1, 0.5),
+  exact("claude-haiku-4-5", 1, 5),
+  exact("claude-opus-4-5", 5, 25),
+  exact("claude-opus-4-6", 5, 25),
+  exact("claude-opus-4-7", 5, 25),
+  exact("claude-opus-4-8", 5, 25),
+  { model: "claude-sonnet-4", match: "prefix", inputPerM: 3, outputPerM: 15 },
+  // OpenAI
+  exact("gpt-6.2-sol", 2, 10, 0.1),
+  exact("gpt-6.2-astra", 8, 40, 0.4),
+  exact("gpt-6-sol", 2, 10),
+  exact("gpt-6-astra", 10, 50),
+  exact("gpt-6.1-terra", 1, 5),
+  exact("gpt-6-luna", 0.1, 0.5),
+  exact("gpt-5.6-sol", 4, 20),
+  exact("gpt-5.6-terra", 2, 12),
+  exact("gpt-5.6-luna", 0.2, 1.2),
+  exact("gpt-5.5", 5, 30),
+  exact("gpt-5.4", 2.5, 15),
+  exact("gpt-5", 1.25, 10),
+  exact("gpt-5-mini", 0.25, 2),
+  // xAI
+  exact("grok-4.7", 2, 6),
+  exact("grok-4.20-0309-non-reasoning", 1.25, 2.5, 0.2),
+  // Google
+  exact("gemini-4-neon", 3, 15, 0.15),
+  exact("gemini-4-carbon", 4, 20, 0.2),
+  exact("gemini-4-argon", 4, 20),
+  exact("gemini-4-hydrogen", 1.5, 7.5),
+  // gemini-3.8-flash is scheduled to rise to 1.5/7.5 on 2027-01-01.
+  exact("gemini-3.8-flash", 0.75, 3.75),
 ];
 
-export function estimateCostUsd(model: string, inputTokens: number, outputTokens: number): number {
+export interface ModelPriceLookup {
+  /** False when the model is not in the table and the generic default was used. */
+  known: boolean;
+  inputPerM: number;
+  outputPerM: number;
+  cachedInputPerM?: number;
+  /** The table row that matched, if any. */
+  matched?: string;
+}
+
+const SNAPSHOT_SUFFIX = /^-\d{8}$/;
+
+function rowMatches(row: ModelPrice, lower: string): boolean {
+  if (row.match === "prefix") return lower.startsWith(row.model);
+  return lower === row.model || (lower.startsWith(row.model) && SNAPSHOT_SUFFIX.test(lower.slice(row.model.length)));
+}
+
+export function lookupModelPrice(model: string): ModelPriceLookup {
   const lower = model.toLowerCase();
-  const match = PRICE_TABLE.find((p) => lower.startsWith(p.prefix));
-  const inputRate = match?.inputPerM ?? 3;
-  const outputRate = match?.outputPerM ?? 15;
-  return (inputTokens / 1_000_000) * inputRate + (outputTokens / 1_000_000) * outputRate;
+  let best: ModelPrice | undefined;
+  for (const row of PRICE_TABLE) {
+    if (!rowMatches(row, lower)) continue;
+    if (!best || row.model.length > best.model.length) best = row;
+  }
+  if (!best) return { known: false, inputPerM: DEFAULT_PRICE.inputPerM, outputPerM: DEFAULT_PRICE.outputPerM };
+  return {
+    known: true,
+    inputPerM: best.inputPerM,
+    outputPerM: best.outputPerM,
+    ...(best.cachedInputPerM !== undefined ? { cachedInputPerM: best.cachedInputPerM } : {}),
+    matched: best.model,
+  };
+}
+
+export type PricedProvider = keyof typeof DEFAULT_CACHED_INPUT_FACTOR;
+
+/**
+ * Fraction of the normal input price charged for cached-input tokens: derived from the
+ * row's cachedInputPerM when present, otherwise the provider's default factor.
+ */
+export function cachedInputFactor(model: string, provider: PricedProvider): number {
+  const price = lookupModelPrice(model);
+  if (price.known && price.cachedInputPerM !== undefined && price.inputPerM > 0) {
+    return price.cachedInputPerM / price.inputPerM;
+  }
+  return DEFAULT_CACHED_INPUT_FACTOR[provider];
+}
+
+/** Input tokens as full-price-equivalent tokens: cached reads discounted, Anthropic cache writes surcharged. */
+export function effectiveInputTokens(
+  model: string,
+  provider: PricedProvider,
+  uncachedTokens: number,
+  cachedTokens: number,
+  cacheWriteTokens = 0,
+): number {
+  return (
+    Math.max(0, uncachedTokens) +
+    Math.round(cachedTokens * cachedInputFactor(model, provider)) +
+    Math.round(cacheWriteTokens * ANTHROPIC_CACHE_WRITE_FACTOR)
+  );
+}
+
+export function estimateCostUsd(model: string, inputTokens: number, outputTokens: number): number {
+  const price = lookupModelPrice(model);
+  return (inputTokens / 1_000_000) * price.inputPerM + (outputTokens / 1_000_000) * price.outputPerM;
 }
 
 export function zeroUsage(): TokenUsage {

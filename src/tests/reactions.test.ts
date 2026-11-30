@@ -43,8 +43,8 @@ test("estimateCostUsd prices all 4 fast reaction sibling models via PRICE_TABLE"
   // 1M input + 1M output -> inputPerM + outputPerM
   assert.equal(estimateCostUsd("claude-sonnet-5-5", 1_000_000, 1_000_000), 12);
   assert.equal(estimateCostUsd("gpt-5-mini", 1_000_000, 1_000_000), 2.25);
-  assert.equal(estimateCostUsd("grok-4.20-0309-non-reasoning", 1_000_000, 1_000_000), 8);
-  assert.equal(estimateCostUsd("gemini-3.8-flash", 1_000_000, 1_000_000), 2.8);
+  assert.equal(estimateCostUsd("grok-4.20-0309-non-reasoning", 1_000_000, 1_000_000), 3.75);
+  assert.equal(estimateCostUsd("gemini-3.8-flash", 1_000_000, 1_000_000), 4.5);
 });
 
 test("extractJsonBlock handles prose, braces inside strings, trailing braces, and unclosed code fences", () => {
