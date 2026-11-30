@@ -9,6 +9,7 @@
     "build:ui": "vite build --config vite.config.ts",
     "build": "npm run build:server && npm run build:ui",
     "install-plugin": "npm run build && node scripts/install-plugin.mjs",
+    "uninstall-plugin": "node scripts/install-plugin.mjs --uninstall",
     "test": "node --test dist/tests/*.test.js"
   },
   "dependencies": {
