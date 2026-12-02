@@ -58,7 +58,9 @@ Each run uses one of two modes:
 | `grounded` | Specs, memos, RFCs, small fixed sets of files | Selected files are extracted to text and placed in the prompt; one turn each. |
 | `tools` | Large folders, codebases, spreadsheets and datasets | Candidates explore the folder with read-only tools and can run Python for analysis, for several turns. |
 
-The side pane shows each seat's progress live, the claim map of agreements and disagreements, each candidate's deliverable, and a toggle to reveal which vendor wrote which answer.
+The side pane shows each seat's progress live (including when it starts writing its answer), the claim map of agreements and disagreements, each candidate's deliverable, and a toggle to reveal which vendor wrote which answer.
+
+Blinding has two switches in **Keys & Models**. **Blind seats in this pane by default** decides whether a new run opens with the models hidden from you. **Keep the chat assistant blind** (on by default) means the Antigravity agent that merges the answers only ever sees "Candidate A" to "Candidate D", even after you reveal the models in the pane; turn it off if you want the agent to see whatever the pane shows.
 
 ## Cost and time
 
@@ -86,12 +88,12 @@ One known limit on macOS: sandboxed code can still read the launch environment o
 
 ## Advanced settings
 
-These live in `config.json` in the plugin data directory and have no control in the side pane yet. Both are off by default.
+These are at the bottom of **Keys & Models** in the side pane (and in `config.json` in the plugin data directory). Both are off by default.
 
 | Setting | Effect |
 |---|---|
-| `"stragglerGraceSeconds": 30` | Once every other API seat has finished, the last seat gets this many seconds and is then stopped, so a run is not held to its slowest model. In the benchmark logs the slowest seat finished about 90 seconds after the others on average. The trade-off is losing that seat's answer. Needs three or more API seats. |
-| `"allowUnsandboxedPython": true` | Lets the Python analysis tool run where no OS sandbox exists. See [Sandbox](#sandbox) before enabling it. |
+| **Stop the last seat after** (`"stragglerGraceSeconds": 30`) | Once every other API seat has finished, the last seat gets this many seconds and is then stopped, so a run is not held to its slowest model. In the benchmark logs the slowest seat finished about 90 seconds after the others on average. The trade-off is losing that seat's answer. Needs three or more API seats. |
+| **Run Python without a sandbox** (`"allowUnsandboxedPython": true`) | Lets the Python analysis tool run where no OS sandbox exists. The switch is disabled on a computer that has one. See [Sandbox](#sandbox) before enabling it. |
 
 Each seat also has a fixed deadline (6 minutes in grounded mode, 10 in tools mode), and you can stop a run at any time with **Stop run** in the side pane or by asking the agent to cancel it.
 

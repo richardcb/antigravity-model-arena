@@ -92,3 +92,24 @@ test("ui synthesize (wired): preview first, user edits are what gets sent, as ro
   await pane.click("#btn-composer-cancel");
   assert.equal(pane.host.sent.length, 1, "cancel sends nothing");
 });
+
+test("ui claims (wired): re-running reactions unticks claims whose id now names different text", async () => {
+  const run = injectedRun();
+  run.rounds[0].claimMap[0].quote = "Churn is assumed flat.";
+  run.rounds[0].claimMap[1].quote = "Payback is eleven months.";
+  const rerun = structuredClone(run);
+  // claim_1 is a different passage after the re-run; claim_2 is the same one.
+  rerun.rounds[0].claimMap[0].quote = "Pricing ignores the enterprise tier.";
+  const pane = await bootPane({
+    initialState: { activeRun: run, runs: [], providers: [] },
+    handlers: { app_run_reactions: () => ({ content: [{ type: "text", text: "ok" }], structuredContent: { activeRun: rerun } }) },
+  });
+  await pane.click('[data-tab="claims"]');
+  await pane.check(`[data-graft-key="${claimKey("claim_1")}"]`, true);
+  await pane.check(`[data-graft-key="${claimKey("claim_2")}"]`, true);
+  await pane.click("#btn-run-reactions");
+  await pane.settle();
+  assert.match(pane.text(), /Pricing ignores the enterprise tier\./);
+  assert.equal(pane.q<HTMLInputElement>(`[data-graft-key="${claimKey("claim_1")}"]`)!.checked, false);
+  assert.equal(pane.q<HTMLInputElement>(`[data-graft-key="${claimKey("claim_2")}"]`)!.checked, true);
+});

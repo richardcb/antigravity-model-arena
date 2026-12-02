@@ -21,6 +21,7 @@ import type {
   ReactionType,
   ReasoningEffort,
   RunSummary,
+  SeatLiveProgress,
 } from "./types.js";
 
 export type TabId = "overview" | "claims" | "candidates" | "settings";
@@ -47,9 +48,19 @@ export interface SettingsDraft {
   defaultMode: ArenaMode;
   defaultRunReactions: boolean;
   blindByDefault: boolean;
+  blindAssistant: boolean;
   includeNativeGemini: boolean;
+  /** Seconds, as typed; parsed when the draft is saved. */
+  stragglerGraceSeconds: string;
+  allowUnsandboxedPython: boolean;
   /** True once the user changed anything since the last seed/save. */
   dirty: boolean;
+}
+
+/** Whole seconds from 0 to 600; anything else is 0 (wait for every seat). */
+function parseGraceSeconds(v: unknown): number {
+  const n = typeof v === "number" ? v : Number(String(v ?? "").trim());
+  return Number.isFinite(n) && n > 0 ? Math.min(600, Math.floor(n)) : 0;
 }
 
 export function draftFromConfig(cfg: ArenaConfig | null, providers: ProviderStatus[] = []): SettingsDraft {
@@ -75,7 +86,10 @@ export function draftFromConfig(cfg: ArenaConfig | null, providers: ProviderStat
     defaultMode: cfg?.defaultMode === "tools" ? "tools" : "grounded",
     defaultRunReactions: Boolean(cfg?.defaultRunReactions),
     blindByDefault: Boolean(cfg?.blindByDefault),
+    blindAssistant: cfg?.blindAssistant !== false,
     includeNativeGemini: Boolean(cfg?.includeNativeGemini),
+    stragglerGraceSeconds: String(parseGraceSeconds(cfg?.stragglerGraceSeconds)),
+    allowUnsandboxedPython: cfg?.allowUnsandboxedPython === true,
     dirty: false,
   };
 }
@@ -104,7 +118,10 @@ export function applyDraftInput(draft: SettingsDraft, field: string, value: stri
     draft.defaultMode = value === "tools" ? "tools" : "grounded";
   } else if (kind === "defaultRunReactions") draft.defaultRunReactions = Boolean(value);
   else if (kind === "blindByDefault") draft.blindByDefault = Boolean(value);
+  else if (kind === "blindAssistant") draft.blindAssistant = Boolean(value);
   else if (kind === "includeNativeGemini") draft.includeNativeGemini = Boolean(value);
+  else if (kind === "stragglerGraceSeconds") draft.stragglerGraceSeconds = String(value);
+  else if (kind === "allowUnsandboxedPython") draft.allowUnsandboxedPython = Boolean(value);
   else return false;
   draft.dirty = true;
   return true;
@@ -121,7 +138,7 @@ export function draftKeyUpdates(draft: SettingsDraft): Partial<Record<ApiProvide
 }
 
 /** The app_save_config argument object for the current draft. */
-export function draftConfigPayload(draft: SettingsDraft): Record<string, string | boolean | undefined> {
+export function draftConfigPayload(draft: SettingsDraft): Record<string, string | number | boolean | undefined> {
   const d = draft.providers;
   const model = (p: ApiProviderId) => d[p].model.trim() || undefined;
   return {
@@ -142,6 +159,9 @@ export function draftConfigPayload(draft: SettingsDraft): Record<string, string 
     defaultMode: draft.defaultMode,
     defaultRunReactions: draft.defaultRunReactions,
     blindByDefault: draft.blindByDefault,
+    blindAssistant: draft.blindAssistant,
+    stragglerGraceSeconds: parseGraceSeconds(draft.stragglerGraceSeconds),
+    allowUnsandboxedPython: draft.allowUnsandboxedPython,
   };
 }
 
@@ -181,6 +201,10 @@ export interface ViewState {
   connectError: string | null;
   /** Memo of first-seen start times for seats that have no server timestamp (key: runId:round:label). */
   seatFirstSeenMs: Map<string, number>;
+  /** Seats of the active round that are streaming an answer right now, by seat label. */
+  liveProgress: Record<string, SeatLiveProgress>;
+  /** Whether this computer has an OS sandbox for model-written Python; null until the server says. */
+  osSandbox: boolean | null;
 }
 
 export interface ViewDeps {
@@ -215,6 +239,8 @@ export function createInitialViewState(): ViewState {
     recentlyLockedLabels: new Set(),
     settingsDraft: null,
     seatFirstSeenMs: new Map(),
+    liveProgress: {},
+    osSandbox: null,
     composer: null,
     canOpenLinks: false,
     fullTextStatus: "idle",
@@ -465,6 +491,9 @@ function normRound(v: unknown, idx: number): ArenaRound {
     judgeVerdict: normVerdict(r.judgeVerdict),
     reactionUsage: normUsage(r.reactionUsage),
     reactionDurationMs: optNum(r.reactionDurationMs),
+    ...(typeof r.reactionsCompletedAt === "string" && r.reactionsCompletedAt
+      ? { reactionsCompletedAt: r.reactionsCompletedAt }
+      : {}),
     reactionErrors: Object.keys(reactionErrors).length ? reactionErrors : undefined,
     ...(typeof r.judgeError === "string" && r.judgeError ? { judgeError: r.judgeError } : {}),
   };
@@ -509,6 +538,16 @@ export function normalizeRun(v: unknown): ArenaRun | null {
   };
 }
 
+/** Seats that are streaming an answer, by label; anything malformed is dropped. */
+export function normalizeLiveProgress(v: unknown): Record<string, SeatLiveProgress> {
+  const out: Record<string, SeatLiveProgress> = {};
+  for (const [label, raw] of Object.entries(obj(v))) {
+    const o = obj(raw);
+    if (o.phase === "writing") out[label] = { phase: "writing", chars: Math.max(0, Math.round(num(o.chars))) };
+  }
+  return out;
+}
+
 export function normalizeRunSummaries(v: unknown): RunSummary[] {
   return arr(v).map((x) => {
     const o = obj(x);
@@ -547,8 +586,12 @@ function reactionClass(type: string): string {
   return type === "CHALLENGE" ? "danger" : type === "EXPLORE" ? "warn" : type === "KEEP" ? "ok" : "info";
 }
 
+/**
+ * The name a seat is shown under: its label ("Candidate A"), the same words the
+ * judge, the reviewers and the chat assistant use for it.
+ */
 export function shortSeatName(label: unknown): string {
-  return toText(label).replace(/^Candidate\s+/i, "Seat ");
+  return toText(label).trim();
 }
 
 export function ordinal(n: number): string {
@@ -690,7 +733,12 @@ export function computeLanePct(
   return 6;
 }
 
-function latestToolActivity(c: CandidateResult): string {
+function formatChars(n: number): string {
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+}
+
+function latestToolActivity(c: CandidateResult, live?: SeatLiveProgress): string {
+  if (live?.phase === "writing") return `writing · ${formatChars(live.chars)} chars`;
   if (c.toolTrace.length) {
     return c.toolTrace[c.toolTrace.length - 1].tool;
   }
@@ -706,7 +754,12 @@ export function computeJudgeRanks(round: ArenaRound): Map<string, number> {
     if (b.label === verdict.recommendedBaseLabel) return 1;
     return b.totalScore - a.totalScore;
   });
-  sorted.forEach((s, idx) => ranks.set(s.label, idx + 1));
+  // Seats level on points share a place (the recommended base always stands alone in first).
+  sorted.forEach((s, idx) => {
+    const prev = sorted[idx - 1];
+    const tied = idx > 1 && prev.totalScore === s.totalScore;
+    ranks.set(s.label, tied ? ranks.get(prev.label)! : idx + 1);
+  });
   return ranks;
 }
 
@@ -762,6 +815,9 @@ export function computeSignature(state: ViewState, nowMs = 0): string {
     stalled: nowMs ? isStalled(run, nowMs) : false,
     reactionErrors: Object.keys(round?.reactionErrors ?? {}).length,
     updatedAt: run?.updatedAt ?? "",
+    live: state.liveProgress,
+    osSandbox: state.osSandbox,
+    blindAssistant: state.config?.blindAssistant,
     tab: state.tab,
     claimFilter: state.claimFilter,
     selCand: state.selectedCandidateLabel,
@@ -961,7 +1017,7 @@ function renderRaceLanes(state: ViewState, run: ArenaRun, round: ArenaRound, now
       if (c.status === "completed") {
         tagHtml = `<span class="pill ok mono">${speedRank ? ordinal(speedRank) : "Locked"}</span>`;
       } else if (c.status === "running") {
-        tagHtml = `<span class="pill info mono"><span class="pill-dot pulse"></span>${esc(latestToolActivity(c))}</span>`;
+        tagHtml = `<span class="pill info mono"><span class="pill-dot pulse"></span>${esc(latestToolActivity(c, state.liveProgress[c.label]))}</span>`;
       } else if (c.status === "failed") {
         tagHtml = `<span class="pill danger" title="${esc(c.error ?? "")}">${c.error ? `Failed: ${esc(explainSeatError(c.error).headline)}` : "Failed"}</span>`;
       }
@@ -1141,9 +1197,11 @@ function trimmedNoteHtml(state: ViewState, c: CandidateResult): string {
   return `<div class="tiny trimmed-note" role="status">${msg}</div>`;
 }
 
-function blindNoteHtml(run: ArenaRun): string {
+function blindNoteHtml(run: ArenaRun, assistantBlind: boolean): string {
   return run.revealed
-    ? `<div class="tiny blind-note">Models revealed. Hide Models returns to blind seat labels; scores are unchanged.</div>`
+    ? `<div class="tiny blind-note">Models revealed. Hide Models returns to blind seat labels; scores are unchanged. ${
+        assistantBlind ? "The chat assistant still sees seat labels only." : "The chat assistant can see them too."
+      }</div>`
     : `<div class="tiny blind-note">Blind mode: seats are shuffled and labelled A–D so you judge the answers, not the brands. Reveal Models shows which lab and model wrote each seat; it changes nothing else.</div>`;
 }
 
@@ -1220,11 +1278,20 @@ function renderOverview(state: ViewState, nowMs: number): string {
   const speedRanks = computeSpeedRanks(round);
   const isFreshReveal = nowMs - state.justRevealedAt < 500;
   const maxDurMs = round.candidates.reduce((m, c) => Math.max(m, c.durationMs), 0);
+  // Stages run one after another, so the run's time is their sum (the race takes as long as its slowest seat).
+  const stageTimes = (
+    [
+      ["Race", maxDurMs],
+      ["Reactions", round.reactionDurationMs ?? 0],
+      ["Judge", round.judgeVerdict?.durationMs ?? 0],
+    ] as Array<[string, number]>
+  ).filter(([, ms]) => ms > 0);
+  const totalDurMs = stageTimes.reduce((sum, [, ms]) => sum + ms, 0);
 
   const promptDisclosure = `
     <details class="prompt-disclosure">
       <summary>
-        <span>▸ Prompt${run.contextFiles.length ? ` and ${run.contextFiles.length} grounded files` : ""}</span>
+        <span>▸ Prompt${run.contextFiles.length ? ` and ${run.contextFiles.length} grounded file${run.contextFiles.length === 1 ? "" : "s"}` : ""}</span>
         <span class="tiny">Expand</span>
       </summary>
       <div class="prompt-disclosure-body">${esc(round.prompt)}</div>
@@ -1245,7 +1312,7 @@ function renderOverview(state: ViewState, nowMs: number): string {
         <span class="muted">Round ${round.roundIndex + 1}</span>
       </div>
       <div class="row-right">
-        <span class="tiny mono">${(maxDurMs / 1000).toFixed(1)}s total</span>
+        <span class="tiny mono" title="${esc(stageTimes.map(([name, ms]) => `${name} ${(ms / 1000).toFixed(1)}s`).join(" + "))}" data-total-time>${(totalDurMs / 1000).toFixed(1)}s total</span>
         <span class="mono" style="font-size:11.5px;font-weight:700;color:var(--ok)" data-total-cost>${formatCost(run.totalEstimatedCostUsd)}</span>
       </div>
     </div>
@@ -1371,11 +1438,19 @@ function renderOverview(state: ViewState, nowMs: number): string {
       <div class="judge-card">
         <div class="row">
           <strong>Cross-Vendor Judge</strong>
-          <span class="tiny mono">${esc(verdict.judgeModel)}</span>
+          <span class="row-left">
+            <span class="tiny mono">${esc(verdict.judgeModel)}</span>
+            <button class="sm" id="btn-run-judge" ${state.busy ? "disabled" : ""}>Re-run</button>
+          </span>
         </div>
+        ${
+          isVerdictOlderThanReactions(round)
+            ? `<div class="tiny paraphrase-note" role="note" data-stale-verdict>Scored before the current peer reactions were written. Re-run to score against them.</div>`
+            : ""
+        }
         <p class="judge-summary"><strong>${esc(shortSeatName(verdict.recommendedBaseLabel))}</strong> — ${esc(verdict.summary)}</p>
         <div class="judge-grid-head" style="--crit-count:${critCount}">
-          <span>Seat</span>
+          <span>Candidate</span>
           ${critHeaders}
           <span class="total-head">Total</span>
         </div>
@@ -1401,7 +1476,7 @@ function renderOverview(state: ViewState, nowMs: number): string {
     `;
   }
 
-  return `${endBanner}${summaryStrip}${blindNoteHtml(run)}<div class="seat-grid">${seatsHtml}</div>${judgeHtml}${promptDisclosure}`;
+  return `${endBanner}${summaryStrip}${blindNoteHtml(run, state.config?.blindAssistant !== false)}<div class="seat-grid">${seatsHtml}</div>${judgeHtml}${promptDisclosure}`;
 }
 
 function renderClaimMap(state: ViewState, deps: ViewDeps): string {
@@ -1796,13 +1871,32 @@ function renderSettings(state: ViewState): string {
       </label>
 
       <label class="toggle-row">
-        <span class="muted">Blind seats by default</span>
+        <span class="muted">Blind seats in this pane by default <span class="tiny">(off: new runs open with each seat's model shown here)</span></span>
         <span class="switch"><input type="checkbox" id="cfg-blind" data-draft="blindByDefault" ${draft.blindByDefault ? "checked" : ""} /><span class="switch-slider"></span></span>
+      </label>
+
+      <label class="toggle-row">
+        <span class="muted">Keep the chat assistant blind <span class="tiny">(on: it only ever sees Candidate A–D, even after you reveal models here; off: it sees the models whenever this pane shows them)</span></span>
+        <span class="switch"><input type="checkbox" id="cfg-blind-assistant" data-draft="blindAssistant" ${draft.blindAssistant ? "checked" : ""} /><span class="switch-slider"></span></span>
       </label>
 
       <label class="toggle-row">
         <span class="muted">Use Antigravity Gemini fallback if no key</span>
         <span class="switch"><input type="checkbox" id="cfg-gemini" data-draft="includeNativeGemini" ${draft.includeNativeGemini ? "checked" : ""} /><span class="switch-slider"></span></span>
+      </label>
+
+      <label class="toggle-row">
+        <span class="muted">Stop the last seat after <span class="tiny">(seconds it may keep running once every other seat has answered, in runs of three or more; 0 waits for every seat)</span></span>
+        <input type="number" id="cfg-straggler" class="num-input" data-draft="stragglerGraceSeconds" min="0" max="600" step="5" inputmode="numeric" aria-label="Seconds to wait for the last seat" value="${esc(draft.stragglerGraceSeconds)}" />
+      </label>
+
+      <label class="toggle-row">
+        <span class="muted">Run Python without a sandbox <span class="tiny">(${
+          state.osSandbox === true
+            ? "not needed: this computer has an OS sandbox, so model-written code always runs inside it"
+            : "this computer has no OS sandbox. On: model-written code runs with your own file and network access. Off: Python analysis is refused"
+        })</span></span>
+        <span class="switch"><input type="checkbox" id="cfg-unsandboxed" data-draft="allowUnsandboxedPython" ${draft.allowUnsandboxedPython ? "checked" : ""} ${state.osSandbox === true ? "disabled" : ""} /><span class="switch-slider"></span></span>
       </label>
       ${draft.dirty ? `<div class="tiny" style="color:var(--warn)">Unsaved changes — press Save Settings to keep them.</div>` : ""}
     </div>
@@ -1881,6 +1975,32 @@ function renderComposer(state: ViewState): string {
 // candidate or the judge wrote could carry a prompt injection, so these messages name
 // harness-generated identifiers (run ID, seat labels, claim IDs, graft numbers) and tell
 // the agent to read the text itself with arena_get_run, where it arrives as tool output.
+
+/** True when the judge scored this round before its current peer reactions were written. */
+export function isVerdictOlderThanReactions(round: Pick<ArenaRound, "judgeVerdict" | "reactionsCompletedAt">): boolean {
+  const scored = Date.parse(round.judgeVerdict?.createdAt ?? "");
+  const reacted = Date.parse(round.reactionsCompletedAt ?? "");
+  return Number.isFinite(scored) && Number.isFinite(reacted) && scored < reacted;
+}
+
+/**
+ * Claim ids and graft numbers are positions in a list, so after a re-run of the
+ * reactions or the judge the same key names different text. Drops every checked
+ * key whose item is no longer the one the user ticked.
+ */
+export function dropStaleSelections(prev: ArenaRound | null, next: ArenaRound | null, keys: Set<string>): void {
+  const sigs = (round: ArenaRound | null): Map<string, string> => {
+    const out = new Map<string, string>();
+    for (const cm of round?.claimMap ?? []) out.set(claimKey(cm.id), `${cm.originatorLabel}\n${cm.quote}`);
+    (round?.judgeVerdict?.suggestedGrafts ?? []).forEach((g, idx) => out.set(graftKey(idx), `${g.fromLabel}\n${g.idea}`));
+    return out;
+  };
+  const before = sigs(prev);
+  const after = sigs(next);
+  for (const key of [...keys]) {
+    if (before.has(key) && before.get(key) !== after.get(key)) keys.delete(key);
+  }
+}
 
 export function claimKey(id: string): string {
   return `claim:${id}`;

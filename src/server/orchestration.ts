@@ -10,6 +10,7 @@ import type {
   ApiProviderId,
   ArenaMode,
   ArenaRound,
+  SeatLiveProgress,
   ArenaRun,
   CandidateResult,
   ClaimGroupBucket,
@@ -113,6 +114,21 @@ function isPidAlive(pid: number): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "EPERM";
   }
+}
+
+// How far each running seat has got with its answer. Memory only: it changes many
+// times a second, and the process that runs the seats is the one the pane asks.
+const seatProgress = new Map<string, SeatLiveProgress>();
+const seatProgressKey = (runId: string, roundIdx: number, label: string) => `${runId}\n${roundIdx}\n${label}`;
+
+/** Live progress of the seats of one round that are streaming an answer right now, by seat label. */
+export function getSeatProgress(runId: string, roundIdx: number): Record<string, SeatLiveProgress> {
+  const prefix = seatProgressKey(runId, roundIdx, "");
+  const out: Record<string, SeatLiveProgress> = {};
+  for (const [key, value] of seatProgress) {
+    if (key.startsWith(prefix)) out[key.slice(prefix.length)] = value;
+  }
+  return out;
 }
 
 const RUNNING_STATUSES = new Set<ArenaRun["status"]>(["running_candidates", "running_reactions", "running_judge"]);
@@ -352,7 +368,9 @@ export function splitResponseAndRationale(raw: string): { response: string; rati
     const body = section.replace(/^\n##[^\n]*\n?/, "");
     const hasLaterSection = /(^|\n)#{1,2}\s+\S/.test(body);
     if (!hasLaterSection) {
-      return { response: raw.slice(0, last.index).trim(), rationale: section.trim() };
+      // A rule that separated the two sections would otherwise dangle at the end of the answer.
+      const response = raw.slice(0, last.index).replace(/(\n[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*)+\s*$/, "").trim();
+      return { response, rationale: section.trim() };
     }
   }
   return { response: raw.trim(), rationale: "" };
@@ -363,32 +381,52 @@ export function splitResponseAndRationale(raw: string): { response: string; rati
  * Contested (CHALLENGE) -> Open (EXPLORE) -> Pivotal (CORE/SHIFT) -> Kept (KEEP).
  */
 export function buildClaimMap(reactions: PeerReaction[]): ClaimMapEntry[] {
-  const byKey = new Map<string, ClaimMapEntry>();
+  // Two reviewers rarely cut a quote at the same word. Reactions belong to the
+  // same claim when they target the same seat and one quote contains the other.
+  const MIN_OVERLAP_CHARS = 24;
+  const claims: Array<{ entry: ClaimMapEntry; norm: string }> = [];
 
   for (const r of reactions) {
     if (!r.quote?.trim()) continue;
     const normQuote = r.quote.trim().replace(/\s+/g, " ");
-    const key = `${r.targetLabel}::${normQuote.toLowerCase().slice(0, 120)}`;
-    const existing = byKey.get(key);
-    if (!existing) {
-      byKey.set(key, {
-        id: `claim_${byKey.size + 1}`,
-        bucket: REACTION_TO_BUCKET[r.type],
-        strongestReaction: r.type,
-        originatorLabel: r.targetLabel,
-        quote: normQuote,
-        ...(r.verbatim === false ? { quoteVerbatim: false } : {}),
-        reactions: [{ fromLabel: r.fromLabel, type: r.type, comment: r.comment }],
+    const norm = normalizeForQuoteMatch(normQuote);
+    const found = claims.find(
+      (c) =>
+        c.entry.originatorLabel === r.targetLabel &&
+        (c.norm === norm ||
+          (Math.min(c.norm.length, norm.length) >= MIN_OVERLAP_CHARS && (c.norm.includes(norm) || norm.includes(c.norm))))
+    );
+    if (!found) {
+      claims.push({
+        norm,
+        entry: {
+          id: `claim_${claims.length + 1}`,
+          bucket: REACTION_TO_BUCKET[r.type],
+          strongestReaction: r.type,
+          originatorLabel: r.targetLabel,
+          quote: normQuote,
+          ...(r.verbatim === false ? { quoteVerbatim: false } : {}),
+          reactions: [{ fromLabel: r.fromLabel, type: r.type, comment: r.comment }],
+        },
       });
     } else {
+      const existing = found.entry;
       existing.reactions.push({ fromLabel: r.fromLabel, type: r.type, comment: r.comment });
       if (REACTION_STRENGTH[r.type] > REACTION_STRENGTH[existing.strongestReaction]) {
         existing.strongestReaction = r.type;
         existing.bucket = REACTION_TO_BUCKET[r.type];
       }
+      // Show the fuller of the two quotes, with that quote's own verbatim flag.
+      if (norm.length > found.norm.length) {
+        found.norm = norm;
+        existing.quote = normQuote;
+        if (r.verbatim === false) existing.quoteVerbatim = false;
+        else delete existing.quoteVerbatim;
+      }
     }
   }
 
+  const byKey = new Map(claims.map((c) => [c.entry.id, c.entry]));
   return Array.from(byKey.values()).sort((a, b) => {
     const bucketDiff = BUCKET_ORDER[a.bucket] - BUCKET_ORDER[b.bucket];
     if (bucketDiff !== 0) return bucketDiff;
@@ -780,6 +818,10 @@ async function runApiCandidates(opts: {
           maxToolTurns: cfg.maxToolTurns,
           pythonTimeoutMs: cfg.pythonTimeoutMs,
           signal: AbortSignal.any([deadlineSignal, cancelSignal, stragglerSignal]),
+          promptCacheKey: `${run.id}:${roundIdx}:${candidate.label}`,
+          onTextProgress: (chars) => {
+            seatProgress.set(seatProgressKey(run.id, roundIdx, candidate.label), { phase: "writing", chars });
+          },
           onTurnProgress: (info) => {
             lastUsage = info.usage;
             const curRun = opts.store.loadRun(opts.runId);
@@ -872,6 +914,7 @@ async function runApiCandidates(opts: {
           candidate.error = err instanceof Error ? err.message : String(err);
         }
       }
+      seatProgress.delete(seatProgressKey(run.id, roundIdx, candidate.label));
       onSeatSettled(candidate.label, candidate.status === "completed");
       // Reload latest run from disk before saving so concurrent updates & onTurnProgress usage are never clobbered
       const latestRun = opts.store.loadRun(opts.runId) ?? run;
@@ -973,15 +1016,45 @@ export function submitNativeCandidate(opts: {
   return run;
 }
 
-/** Whitespace-, quote- and ellipsis-insensitive form used to check that a quote is verbatim. */
+/**
+ * Form used to check that a quote is verbatim. It ignores what a reviewer
+ * drops when lifting words out of a markdown answer: emphasis and code marks,
+ * list bullets, heading and blockquote markers, table pipes, backslash escapes,
+ * curly quotes, case and whitespace. Applied to both the quote and the answer.
+ */
 export function normalizeForQuoteMatch(text: string): string {
   return text
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201c\u201d]/g, '"')
+    // Reviewers answer in JSON, where many swap "double" quotes for 'single' ones.
+    .replace(/[\u2018\u2019\u201c\u201d"]/g, "'")
+    .replace(/^[ \t]*(?:>[ \t]*)*(?:#{1,6}[ \t]+|[-+\u2022][ \t]+|\d{1,3}[.)][ \t]+)?/gm, " ")
+    .replace(/\\([^\w\s])/g, "$1")
+    .replace(/[*`~|]/g, " ")
+    .replace(/(?<![a-z0-9])_+|_+(?![a-z0-9])/gi, " ")
+    .replace(/\s+([.,;:!?)\]])/g, "$1")
+    .replace(/([(\[])\s+/g, "$1")
     .replace(/\s+/g, " ")
-    .replace(/(\.\.\.|\u2026)\s*$/, "")
     .trim()
     .toLowerCase();
+}
+
+/**
+ * True when every part of `quote` appears in the answer, in order. An ellipsis
+ * in the quote marks words the reviewer left out, so the parts either side of
+ * it are matched separately. `normalizedSource` is `normalizeForQuoteMatch(answer)`.
+ */
+export function isVerbatimQuote(quote: string, normalizedSource: string): boolean {
+  const parts = quote
+    .split(/\[?(?:\.{3,}|\u2026)\]?/)
+    .map(normalizeForQuoteMatch)
+    .filter(Boolean);
+  if (!parts.length) return false;
+  let from = 0;
+  for (const part of parts) {
+    const at = normalizedSource.indexOf(part, from);
+    if (at === -1) return false;
+    from = at + part.length;
+  }
+  return true;
 }
 
 const VALID_REACTION_TYPES = new Set<ReactionType>(["KEEP", "EXPLORE", "CHALLENGE", "CORE", "SHIFT"]);
@@ -1179,7 +1252,7 @@ Rules:
           if (!quote) continue;
           // Reviewers are asked for verbatim quotes; record whether this one really is,
           // so a paraphrase or an invented quote is visible rather than trusted.
-          const verbatim = (peerTextByLabel.get(targetLabel) ?? "").includes(normalizeForQuoteMatch(quote));
+          const verbatim = isVerbatimQuote(quote, peerTextByLabel.get(targetLabel) ?? "");
           extracted.push({
             id: `rx_${crypto.randomBytes(3).toString("hex")}`,
             fromLabel: reactor.label,
@@ -1238,6 +1311,7 @@ Rules:
   latestRound.claimMap = buildClaimMap(mergedReactions);
   latestRound.reactionUsage = addUsage(latestRound.reactionUsage, reactionUsage);
   latestRound.reactionDurationMs = Date.now() - started;
+  latestRound.reactionsCompletedAt = new Date().toISOString();
   latestRound.reactionErrors = Object.keys(reactionErrors).length > 0 ? reactionErrors : undefined;
   if (cancelSignal.aborted) latestRound.cancelledAt = new Date().toISOString();
   latestRun.status = settledStatus(latestRun, roundIdx, "reactions");
@@ -1271,8 +1345,16 @@ export function submitPeerReactions(opts: {
     });
   }
   round.claimMap = buildClaimMap(round.reactions);
+  round.reactionsCompletedAt = new Date().toISOString();
   opts.store.saveRun(run);
   return run;
+}
+
+/** True when the judge scored this round before its current peer reactions were written. */
+export function isVerdictOlderThanReactions(round: Pick<ArenaRound, "judgeVerdict" | "reactionsCompletedAt">): boolean {
+  const scored = Date.parse(round.judgeVerdict?.createdAt ?? "");
+  const reacted = Date.parse(round.reactionsCompletedAt ?? "");
+  return Number.isFinite(scored) && Number.isFinite(reacted) && scored < reacted;
 }
 
 export function formatJudgeCandidatesBlock(completed: CandidateResult[], nonce = makeBlockNonce()): string {

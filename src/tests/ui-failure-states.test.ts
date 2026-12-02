@@ -59,9 +59,9 @@ test("ui failures: reactionErrors render as visible chips on the Claim Map", () 
   const run = makeRun(null);
   run.rounds[0].reactionErrors = { "Candidate B": "xai HTTP 429: rate limit" };
   const html = renderApp(st(run, "claims"), NOW);
-  assert.match(textOf(html), /Reactions missing from 1 seat: Seat B: Rate limited/);
+  assert.match(textOf(html), /Reactions missing from 1 seat: Candidate B: Rate limited/);
   run.rounds[0].claimMap = [];
-  assert.match(textOf(renderApp(st(run, "claims"), NOW)), /Seat B: Rate limited/, "also in the empty state");
+  assert.match(textOf(renderApp(st(run, "claims"), NOW)), /Candidate B: Rate limited/, "also in the empty state");
 });
 
 test("ui failures: Settings warns when a seat is enabled without a key", () => {

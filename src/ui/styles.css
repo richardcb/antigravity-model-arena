@@ -107,6 +107,7 @@ body {
 /* ── Controls ─────────────────────────────────────────────────────── */
 select,
 input[type="text"],
+input[type="number"],
 input[type="password"],
 textarea {
   font-family: var(--font);
@@ -873,7 +874,7 @@ button.sm {
 .judge-grid-head,
 .judge-grid-row {
   display: grid;
-  grid-template-columns: 82px repeat(var(--crit-count, 4), minmax(0, 1fr)) 42px;
+  grid-template-columns: 104px repeat(var(--crit-count, 4), minmax(0, 1fr)) 42px;
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
@@ -891,11 +892,19 @@ button.sm {
   color: var(--fg-3);
 }
 
+.judge-grid-head {
+  align-items: end;
+}
+
+/* Criterion names wrap (up to three lines) so they stay readable in a narrow pane. */
 .judge-grid-head .crit-head {
   text-align: center;
-  white-space: nowrap;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .judge-grid-head .total-head {
@@ -1547,6 +1556,12 @@ button.sm {
   gap: 10px;
   cursor: pointer;
   user-select: none;
+}
+
+.num-input {
+  width: 64px;
+  flex-shrink: 0;
+  text-align: right;
 }
 
 .switch {

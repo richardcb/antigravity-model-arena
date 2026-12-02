@@ -20,7 +20,7 @@ test("ui contract (wired): refresh-only tool results load full state via app_get
   await pane.settle();
   const call = pane.host.calls.find((c) => c.name === "app_get_state");
   assert.deepEqual(call?.arguments, { run_id: "run-new-1" });
-  assert.match(pane.text(), /Seat A/, "full run rendered after refresh");
+  assert.match(pane.text(), /Candidate A/, "full run rendered after refresh");
 
   // activeRunId without activeRun also triggers a refresh (refresh flag optional).
   pane.host.calls.length = 0;
@@ -35,7 +35,7 @@ test("ui contract (wired): old payloads that embed activeRun are applied directl
   pane.host.app.ontoolresult?.({ structuredContent: { activeRunId: "r1", activeRun: makeRun(null), runs: [] } });
   await pane.settle();
   assert.equal(pane.host.calls.filter((c) => c.name === "app_get_state").length, 0);
-  assert.match(pane.text(), /Seat B/);
+  assert.match(pane.text(), /Candidate B/);
 });
 
 test("ui contract: error and interrupted runs are end states with an explanation and no running clock", () => {

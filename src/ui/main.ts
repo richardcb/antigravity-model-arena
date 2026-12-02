@@ -11,6 +11,7 @@ import {
   applyDraftInput,
   buildRound2Message,
   buildSynthesisMessage,
+  normalizeLiveProgress,
   normalizeProviders,
   normalizeRun,
   normalizeRunSummaries,
@@ -25,6 +26,7 @@ import {
   getLiveElapsedRunMs,
   isRacingCandidates,
   isRunActive,
+  dropStaleSelections,
   latestRound,
   renderApp,
   type SettingsDraft,
@@ -81,11 +83,16 @@ function applyPayload(sc: Record<string, unknown> | undefined) {
   if ("activeRun" in sc) {
     const nextRun = normalizeRun(sc.activeRun);
     const prevRunId = state.activeRun?.id;
-    const prevRoundIdx = latestRound(state.activeRun)?.roundIndex;
+    const prevRound = latestRound(state.activeRun);
+    const prevRoundIdx = prevRound?.roundIndex;
     state.activeRun = nextRun;
+    if (nextRun?.id === prevRunId && latestRound(nextRun)?.roundIndex === prevRoundIdx) {
+      dropStaleSelections(prevRound, latestRound(nextRun), state.selectedGraftKeys);
+    }
 
     if (nextRun && nextRun.id !== prevRunId) {
       prevCandidateStatus.clear();
+      state.liveProgress = {};
       state.fullTextStatus = "idle";
       state.recentlyLockedLabels.clear();
     }
@@ -123,10 +130,14 @@ function applyPayload(sc: Record<string, unknown> | undefined) {
       }
     }
   }
+  if ("liveProgress" in sc) state.liveProgress = normalizeLiveProgress(sc.liveProgress);
   if (Array.isArray(sc.runs)) state.runs = normalizeRunSummaries(sc.runs);
   if (Array.isArray(sc.providers)) state.providers = normalizeProviders(sc.providers);
   if (sc.config) state.config = sc.config as ArenaConfig;
   if (typeof sc.dotEnvPath === "string") state.dotEnvPath = sc.dotEnvPath;
+  if (sc.pythonSandbox && typeof sc.pythonSandbox === "object") {
+    state.osSandbox = (sc.pythonSandbox as { sandboxed?: unknown }).sandboxed === true;
+  }
   // Seed the Settings draft from saved config, but never clobber unsaved edits.
   if ((sc.config || Array.isArray(sc.providers)) && (!state.settingsDraft || !state.settingsDraft.dirty)) {
     state.settingsDraft = draftFromConfig(state.config, state.providers);

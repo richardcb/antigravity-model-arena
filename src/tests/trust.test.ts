@@ -6,6 +6,7 @@ import path from "node:path";
 import { saveApiKeys, saveConfig, loadConfig } from "../server/config.js";
 import {
   appendArenaRound,
+  buildClaimMap,
   buildCandidatePrompts,
   cancelRun,
   createArenaRun,
@@ -16,8 +17,12 @@ import {
   formatJudgeCandidatesBlock,
   formatPeerReactionCandidatesBlock,
   isTruncatedStopReason,
+  isVerbatimQuote,
+  isVerdictOlderThanReactions,
   markInterruptedRuns,
+  normalizeForQuoteMatch,
   splitResponseAndRationale,
+  submitPeerReactions,
   taskTextForRound,
   validateJudgeScores,
 } from "../server/orchestration.js";
@@ -583,6 +588,44 @@ test("appendArenaRound resolves claim ids to snippets server-side and reports un
   }
 });
 
+test("a verdict scored before later peer reactions is reported as older than them", async () => {
+  const dataDir = mkTmp("trust-stale-verdict-");
+  const store = new RunStore(dataDir);
+  try {
+    const run = await makeTwoSeatRun(dataDir, store);
+    completeSeats(store, run);
+    const [a, b] = run.rounds[0].candidates.map((c) => c.label);
+    run.rounds[0].judgeVerdict = {
+      judgeProvider: "anthropic",
+      judgeModel: "judge-model",
+      recommendedBaseLabel: a,
+      summary: "",
+      convergenceNote: "",
+      candidateScores: [],
+      suggestedGrafts: [],
+      usage: { inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 },
+      durationMs: 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    store.saveRun(run);
+    assert.equal(isVerdictOlderThanReactions(run.rounds[0]), false, "no reactions recorded yet");
+
+    const after = submitPeerReactions({
+      store,
+      runId: run.id,
+      fromLabel: a,
+      reactions: [{ targetLabel: b, type: "CHALLENGE", quote: "Answer from", comment: "thin" }],
+    });
+    assert.ok(after.rounds[0].reactionsCompletedAt);
+    assert.equal(isVerdictOlderThanReactions(after.rounds[0]), true);
+
+    after.rounds[0].judgeVerdict!.createdAt = new Date(Date.now() + 1000).toISOString();
+    assert.equal(isVerdictOlderThanReactions(after.rounds[0]), false, "a verdict written afterwards is current");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("cancelling during the pipeline stops it before any review call is made", async () => {
   const dataDir = mkTmp("trust-cancel-pipeline-");
   const store = new RunStore(dataDir);
@@ -743,4 +786,79 @@ test("reviews refuse to start while a seat is still running, and seats refuse to
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test("isVerbatimQuote ignores markdown formatting but still catches stitched or invented quotes", () => {
+  const answer = [
+    "## Findings",
+    "**Timing (critical).**",
+    "- Team 1 ships in March, so the first allowance has about two months to be used. Most of it lapses.",
+    "- Team 4 ships in March 2030. Its window runs into 2031, which has no allowance.",
+    "  - **The offer will be presented as a capped amount.** It counts as firm only if the sponsor confirms the schedule and that late claims are eligible. `[CONFIRM]`",
+    "- **Partial uptake:** if fewer seats are filled, the ceiling scales at \\$900 per seat.",
+    "> Charging _20%_ on half equates to a **10.0% blended rate**.",
+    "- \"Phase one\" work risks being counted twice.",
+    "",
+    "| Plan total | Low case | Base case |",
+    "|---|---:|---:|",
+    "| Outlay | $1,000 | $2,500 |",
+  ].join("\n");
+  const src = normalizeForQuoteMatch(answer);
+
+  // Words lifted across two bullets.
+  assert.ok(isVerbatimQuote("Most of it lapses. Team 4 ships in March 2030. Its window runs into 2031, which has no allowance.", src));
+  // Bold markers dropped, and a trailing ellipsis where the reviewer stopped mid-sentence.
+  assert.ok(isVerbatimQuote("The offer will be presented as a capped amount. It counts as firm only if the sponsor confirms the schedule...", src));
+  assert.ok(isVerbatimQuote("Partial uptake: if fewer seats are filled, the ceiling scales at $900 per seat.", src));
+  // Formatting kept by the reviewer, curly quotes, an ellipsis in the middle.
+  assert.ok(isVerbatimQuote("Charging 20% on half equates to a **10.0% blended rate**", src));
+  assert.ok(isVerbatimQuote("\u201cTeam 1 ships in March \u2026 Most of it lapses.\u201d".replace(/[\u201c\u201d]/g, ""), src));
+  // Double quotes swapped for single ones, as reviewers do when answering in JSON.
+  assert.ok(isVerbatimQuote("'Phase one' work risks being counted twice.", src));
+  // One table row, cells in order.
+  assert.ok(isVerbatimQuote("Outlay | $1,000 | $2,500", src));
+
+  // A header cell stitched to values from another row is not what the answer says.
+  assert.equal(isVerbatimQuote("Low case | $1,000 | $2,500", src), false);
+  // Parts either side of an ellipsis must appear in that order.
+  assert.equal(isVerbatimQuote("Most of it lapses ... Team 1 ships in March", src), false);
+  assert.equal(isVerbatimQuote("The ceiling scales at $950 per seat.", src), false);
+  assert.equal(isVerbatimQuote("...", src), false);
+});
+
+test("splitResponseAndRationale drops the rule that separated the answer from its alternatives section", () => {
+  const split = splitResponseAndRationale("# Review\n\nBody text.\n\n---\n\n## Alternatives Considered\n\n1. Option one.");
+  assert.equal(split.response, "# Review\n\nBody text.");
+  assert.match(split.rationale, /^## Alternatives Considered/);
+  // A rule inside the answer, and a table separator on the last line, are left alone.
+  assert.equal(splitResponseAndRationale("A\n\n---\n\nB\n\n## Alternatives Considered\nx").response, "A\n\n---\n\nB");
+  assert.equal(splitResponseAndRationale("| a |\n|---|\n\n## Alternatives Considered\nx").response, "| a |\n|---|");
+});
+
+test("buildClaimMap files overlapping quotes of one passage under a single claim", () => {
+  const full = "Four tranches total $90,000, but a fixed yearly cap covers only six full licences per year: 24, not 26.";
+  const map = buildClaimMap([
+    { id: "r1", fromLabel: "Candidate C", targetLabel: "Candidate B", type: "CHALLENGE", quote: full, comment: "Pedantic." },
+    // Same sentence, cut shorter, with emphasis kept by this reviewer.
+    { id: "r2", fromLabel: "Candidate A", targetLabel: "Candidate B", type: "SHIFT", quote: "a fixed yearly cap covers only **six full licences** per year", comment: "Sharper." },
+    // The same words in a different seat's answer are a different claim.
+    { id: "r3", fromLabel: "Candidate B", targetLabel: "Candidate A", type: "KEEP", quote: "a fixed yearly cap covers only six full licences per year", comment: "Agree." },
+    // Too short to count as the same passage.
+    { id: "r4", fromLabel: "Candidate A", targetLabel: "Candidate B", type: "KEEP", quote: "24, not 26.", comment: "Yes." },
+  ]);
+  assert.equal(map.length, 3);
+  const merged = map.find((c) => c.reactions.length === 2)!;
+  assert.equal(merged.id, "claim_1");
+  assert.equal(merged.quote, full, "the fuller quote is shown");
+  assert.equal(merged.bucket, "Contested", "a challenge outranks a shift");
+  assert.deepEqual(merged.reactions.map((r) => r.type), ["CHALLENGE", "SHIFT"]);
+
+  // A longer quote arriving second replaces the shorter one and carries its own verbatim flag.
+  const grown = buildClaimMap([
+    { id: "r1", fromLabel: "Candidate A", targetLabel: "Candidate B", type: "KEEP", quote: "a fixed yearly cap covers only six full licences", comment: "", verbatim: false },
+    { id: "r2", fromLabel: "Candidate C", targetLabel: "Candidate B", type: "KEEP", quote: full, comment: "" },
+  ]);
+  assert.equal(grown.length, 1);
+  assert.equal(grown[0].quote, full);
+  assert.equal(grown[0].quoteVerbatim, undefined);
 });

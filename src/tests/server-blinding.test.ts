@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { saveApiKeys } from "../server/config.js";
+import { saveApiKeys, saveConfig } from "../server/config.js";
 import { createArenaServer, findMetaTerms, scrubVendorNames } from "../server/index.js";
 import { RunStore } from "../server/storage.js";
 import type { ArenaRun } from "../shared/types.js";
@@ -102,11 +102,24 @@ test("blinded tool results carry no vendor map, model names, per-seat costs or v
     assert.deepEqual(providers, ["anthropic", "openai"]);
     assert.equal(typeof state.structuredContent.pythonSandbox.available, "boolean");
 
-    // After the user reveals, the coordinator may see identities and costs.
+    // Revealing models in the pane does not tell the chat assistant, which stays blind by default.
     await client.callTool({ name: "app_toggle_reveal", arguments: { run_id: runId, revealed: true } });
+    const stillBlind = textOf(
+      await client.callTool({ name: "arena_get_run", arguments: { run_id: runId, include_full_responses: true } })
+    );
+    assert.doesNotMatch(stillBlind, /anthropic|openai|claude-|gpt-/i);
+    assert.doesNotMatch(stillBlind, /\$0\.\d{4} ·/, "no per-seat cost");
+
+    // With "Keep the chat assistant blind" off, it sees what the pane shows.
+    saveConfig(dataDir, { blindAssistant: false });
     const revealed = textOf(await client.callTool({ name: "arena_get_run", arguments: { run_id: runId } }));
     assert.match(revealed, /anthropic: claude-/);
     assert.match(revealed, /openai HTTP 401/);
+
+    // Hiding the models in the pane hides them from the assistant again.
+    await client.callTool({ name: "app_toggle_reveal", arguments: { run_id: runId, revealed: false } });
+    const hidden = textOf(await client.callTool({ name: "arena_get_run", arguments: { run_id: runId } }));
+    assert.doesNotMatch(hidden, /anthropic|openai|claude-|gpt-/i);
   } finally {
     globalThis.fetch = origFetch;
     await close();
@@ -145,6 +158,51 @@ test("arena_create_run leaves out keyless providers, warns about comparison word
     assert.match(text, /Left out \(no API key\): openai/);
     assert.match(text, /Warning: the text the candidates will see contains/);
     for (const term of ["arena", "judge", "rubric", "candidate"]) assert.ok(text.includes(`"${term}"`), term);
+  } finally {
+    await close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("the pane's blind default and the chat assistant's blinding are separate switches", async () => {
+  const dataDir = mkTmp("blind-off-");
+  const { client, close } = await connect(dataDir);
+  try {
+    saveApiKeys(dataDir, { anthropic: "sk-ant-mock", openai: "sk-oai-mock" });
+    const create = async (title: string) =>
+      textOf(
+        await client.callTool({
+          name: "arena_create_run",
+          arguments: {
+            title,
+            task: "Summarise the plan.",
+            rubric: [{ name: "A", description: "a" }, { name: "B", description: "b" }],
+            include_native_gemini: false,
+          },
+        })
+      );
+    const runIdOf = (created: string) => /Created Arena run `([^`]+)`/.exec(created)![1];
+
+    // Pane starts revealed; the assistant is still kept blind.
+    saveConfig(dataDir, { blindByDefault: false });
+    const paneOnly = await create("Pane shows models");
+    assert.match(paneOnly, /2 blinded seats/);
+    const paneRun = (await client.callTool({ name: "app_get_state", arguments: { run_id: runIdOf(paneOnly) } })) as unknown as {
+      structuredContent: { activeRun: ArenaRun; config: { blindAssistant: boolean } };
+    };
+    assert.equal(paneRun.structuredContent.activeRun.revealed, true);
+    assert.equal(paneRun.structuredContent.config.blindAssistant, true, "blind unless turned off");
+    const blindGot = textOf(await client.callTool({ name: "arena_get_run", arguments: { run_id: runIdOf(paneOnly) } }));
+    assert.match(blindGot, /Candidate A \(blinded\)/);
+    assert.doesNotMatch(blindGot, /anthropic|openai|claude-|gpt-/i);
+
+    // Both switches off: the creation result says so and results name the models.
+    saveConfig(dataDir, { blindAssistant: false });
+    const created = await create("Blind off");
+    assert.match(created, /2 seats; the user has turned blinding off for both the side pane and you/);
+    assert.doesNotMatch(created, /blinded seats/);
+    const got = textOf(await client.callTool({ name: "arena_get_run", arguments: { run_id: runIdOf(created) } }));
+    assert.match(got, /Candidate [AB] \((anthropic|openai): /);
   } finally {
     await close();
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -248,5 +306,8 @@ test("scrubVendorNames and findMetaTerms", () => {
   assert.doesNotMatch(body, /google|openai|anthropic|gemini/i);
   assert.match(body, /HTTP 429/);
   assert.deepEqual(findMetaTerms("Compare the Q4 plans and recommend one."), []);
+  // The agency's name in capitals is subject matter; the word in any other case is not.
+  assert.deepEqual(findMetaTerms("Summarise the ARENA funding guidelines."), []);
+  assert.deepEqual(findMetaTerms("Throw this in the Arena, then the arena again."), ["arena"]);
   assert.deepEqual(findMetaTerms("The judge scores each candidate with the rubric.").sort(), ["candidate", "judge", "rubric"]);
 });

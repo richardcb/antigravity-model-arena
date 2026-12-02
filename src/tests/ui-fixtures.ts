@@ -110,6 +110,7 @@ export function makeConfig(models: Partial<Record<"anthropic" | "openai" | "xai"
     defaultRunReactions: true,
     maxToolTurns: 4,
     pythonTimeoutMs: 20000,
+    blindAssistant: true,
     blindByDefault: true,
   };
 }

@@ -37,7 +37,13 @@ export interface ArenaConfig {
   defaultRunReactions: boolean;
   maxToolTurns: number;
   pythonTimeoutMs: number;
+  /** New runs open with the side pane showing seat labels only, until the user clicks Reveal Models. */
   blindByDefault: boolean;
+  /**
+   * The chat assistant only ever sees seat labels, even after the user reveals
+   * models in the pane. Off: it sees the models whenever the pane shows them.
+   */
+  blindAssistant: boolean;
   /**
    * Opt-in: let run_python execute model-written code on a platform with no OS
    * sandbox (anything other than macOS sandbox-exec or Linux bubblewrap).
@@ -212,6 +218,14 @@ export interface SteeringSnippet {
   comment?: string;
 }
 
+/** Live state of a running seat, held in server memory only and sent to the side pane. */
+export interface SeatLiveProgress {
+  /** The seat has started streaming its answer (before that it is still reasoning or using tools). */
+  phase: "writing";
+  /** Answer characters received so far. */
+  chars: number;
+}
+
 export interface ArenaRound {
   roundIndex: number;
   prompt: string;
@@ -224,6 +238,8 @@ export interface ArenaRound {
   judgeVerdict: JudgeVerdict | null;
   reactionUsage: TokenUsage;
   reactionDurationMs?: number;
+  /** When the current reactions were written; a verdict older than this was scored against earlier ones. */
+  reactionsCompletedAt?: string;
   reactionErrors?: Record<string, string>;
   /** Why the judge produced no verdict on its last attempt (e.g. incomplete scores). */
   judgeError?: string;
@@ -257,7 +273,7 @@ export interface ArenaRun {
   includeNativeGemini: boolean;
   runReactions: boolean;
   judgeProvider: ApiProviderId;
-  /** Whether user has revealed true model names in the UI for this run */
+  /** Whether the side pane shows true model names for this run (see ArenaConfig.blindAssistant for the chat assistant). */
   revealed: boolean;
   /**
    * "error": fewer than two seats produced a usable answer, so nothing can be compared.

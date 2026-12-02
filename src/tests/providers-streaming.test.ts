@@ -13,6 +13,8 @@ import {
   resetStreamingStateForTests,
   runProviderCompletion,
 } from "../server/providers.js";
+import { createArenaRun, executeApiCandidates, getSeatProgress } from "../server/orchestration.js";
+import { RunStore } from "../server/storage.js";
 import type { ApiProviderId } from "../shared/types.js";
 
 // All responses below are mocked SSE / JSON bodies: no live vendor calls.
@@ -568,6 +570,70 @@ test("streaming: ARENA_DISABLE_STREAMING=1 forces the non-streaming path everywh
     }
   } finally {
     delete process.env.ARENA_DISABLE_STREAMING;
+    globalThis.fetch = origFetch;
+    env.cleanup();
+  }
+});
+
+test("a seat's streamed answer is reported as live progress while it runs, and OpenAI gets a hashed cache key", async () => {
+  const env = setup();
+  const origFetch = globalThis.fetch;
+  const store = new RunStore(env.dataDir);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+  try {
+    const { run } = await createArenaRun({
+      dataDir: env.dataDir,
+      store,
+      title: "Live progress",
+      task: "Write the memo.",
+      rubric: [{ name: "Rigor", description: "r" }, { name: "Clarity", description: "c" }],
+      providers: ["anthropic", "openai"],
+      includeNativeGemini: false,
+      runReactions: false,
+    });
+    const label = (p: ApiProviderId) => run.rounds[0].candidates.find((c) => c.provider === p)!.label;
+
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      seen.push({ url: String(url), body });
+      if (!String(url).includes("api.anthropic.com")) return sseResponse(completeStream("openai"));
+      // Anthropic writes "Hello " and then waits until the test has looked at the progress.
+      const enc = new TextEncoder();
+      const all = completeStream("anthropic");
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(enc.encode(all.slice(0, 4).join("")));
+          await held;
+          controller.enqueue(enc.encode(all.slice(4).join("")));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }) as typeof fetch;
+
+    const done = executeApiCandidates({ dataDir: env.dataDir, store, runId: run.id });
+    let live = getSeatProgress(run.id, 0);
+    for (let i = 0; i < 200 && !live[label("anthropic")]; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+      live = getSeatProgress(run.id, 0);
+    }
+    assert.deepEqual(live[label("anthropic")], { phase: "writing", chars: "Hello ".length });
+    assert.deepEqual(getSeatProgress("some-other-run", 0), {});
+
+    release();
+    const finished = await done;
+    assert.deepEqual(getSeatProgress(run.id, 0), {}, "nothing is reported once the seats have settled");
+    assert.deepEqual(finished.rounds[0].candidates.map((c) => c.response), ["Hello world.", "Hello world."]);
+
+    const openai = seen.find((r) => r.url.includes("api.openai.com"))!;
+    assert.match(String(openai.body.prompt_cache_key), /^arena-[0-9a-f]{32}$/);
+    assert.ok(!JSON.stringify(openai.body.prompt_cache_key).includes(run.id), "the run id itself is never sent");
+    const anthropic = seen.find((r) => r.url.includes("api.anthropic.com"))!;
+    assert.equal(anthropic.body.prompt_cache_key, undefined);
+  } finally {
+    release();
     globalThis.fetch = origFetch;
     env.cleanup();
   }

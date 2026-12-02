@@ -34,6 +34,7 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   maxToolTurns: 4,
   pythonTimeoutMs: 20_000,
   blindByDefault: true,
+  blindAssistant: true,
   allowUnsandboxedPython: false,
   stragglerGraceSeconds: 0,
 };
@@ -375,6 +376,8 @@ export function sanitizeConfig(raw: unknown, base: ArenaConfig): ArenaConfig {
     pythonTimeoutMs,
     blindByDefault:
       typeof raw.blindByDefault === "boolean" ? raw.blindByDefault : base.blindByDefault,
+    // Blind unless the user has explicitly turned it off.
+    blindAssistant: typeof raw.blindAssistant === "boolean" ? raw.blindAssistant : base.blindAssistant !== false,
     // Strictly opt-in: only the literal boolean true enables it. A partial update that
     // does not mention the field (e.g. the pane saving models) keeps the current value.
     allowUnsandboxedPython:

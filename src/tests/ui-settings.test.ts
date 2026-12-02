@@ -38,6 +38,46 @@ test("ui settings: draft payload mirrors edits and only sends typed keys", () =>
   assert.equal(cfg.defaultMode, "tools");
 });
 
+test("ui settings: the two blind switches, the last-seat wait and the unsandboxed switch round-trip", () => {
+  const cfg = makeConfig();
+  cfg.stragglerGraceSeconds = 45;
+  const draft = draftFromConfig(cfg, providers);
+  assert.equal(draft.blindAssistant, true);
+  assert.equal(draft.stragglerGraceSeconds, "45");
+  assert.equal(draft.allowUnsandboxedPython, false);
+  // A config saved before the switch existed keeps the assistant blind.
+  assert.equal(draftFromConfig({ ...cfg, blindAssistant: undefined as unknown as boolean }, providers).blindAssistant, true);
+
+  assert.ok(applyDraftInput(draft, "blindByDefault", false));
+  assert.ok(applyDraftInput(draft, "blindAssistant", false));
+  assert.ok(applyDraftInput(draft, "stragglerGraceSeconds", " 90 "));
+  let payload = draftConfigPayload(draft);
+  assert.equal(payload.blindByDefault, false);
+  assert.equal(payload.blindAssistant, false);
+  assert.equal(payload.stragglerGraceSeconds, 90);
+  assert.equal(payload.allowUnsandboxedPython, false);
+
+  for (const [typed, saved] of [["", 0], ["abc", 0], ["-5", 0], ["12.9", 12], ["99999", 600]] as const) {
+    applyDraftInput(draft, "stragglerGraceSeconds", typed);
+    payload = draftConfigPayload(draft);
+    assert.equal(payload.stragglerGraceSeconds, saved, `typed ${JSON.stringify(typed)}`);
+  }
+
+  const st = createInitialViewState();
+  st.config = cfg;
+  st.providers = providers;
+  st.tab = "settings";
+  st.settingsDraft = draftFromConfig(cfg, providers);
+  st.osSandbox = true;
+  const withSandbox = renderApp(st, Date.now());
+  assert.match(withSandbox, /data-draft="blindByDefault" checked/);
+  assert.match(withSandbox, /data-draft="blindAssistant" checked/);
+  assert.match(withSandbox, /data-draft="stragglerGraceSeconds"[^>]*value="45"/);
+  assert.match(withSandbox, /data-draft="allowUnsandboxedPython"\s+disabled/, "no effect where an OS sandbox exists");
+  st.osSandbox = false;
+  assert.doesNotMatch(renderApp(st, Date.now()), /data-draft="allowUnsandboxedPython"\s+disabled/);
+});
+
 test("ui settings: render reads from the draft, so typed values survive a re-render", () => {
   const st = createInitialViewState();
   st.config = makeConfig();
