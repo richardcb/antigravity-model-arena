@@ -90,6 +90,22 @@ function getRunAbortSignal(runId: string): AbortSignal {
 }
 
 /**
+ * Ref'd deadline AbortSignal that clears its timer as soon as the stage finishes.
+ * Avoids a Node 22 quirk where AbortSignal.any([AbortSignal.timeout(ms), ...])
+ * leaves the underlying timeout unref'd, letting the event loop exit early.
+ */
+function createDeadlineSignal(ms: number): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+  }, ms);
+  return {
+    signal: controller.signal,
+    clear: () => clearTimeout(timer),
+  };
+}
+
+/**
  * Aborts every in-flight provider call for a run. Seats that were running are
  * recorded as failed with a "Cancelled" error by their own stage.
  */
@@ -1273,15 +1289,14 @@ Rules:
 {"reactions":[{"targetLabel":"Candidate B","type":"CHALLENGE","quote":"...","comment":"concise 1-2 sentence explanation"}]}`;
 
   const cancelSignal = getRunAbortSignal(run.id);
-  const phaseSignal = AbortSignal.any([
-    AbortSignal.timeout(opts.deadlineMs ?? DEFAULT_PHASE_DEADLINE_MS),
-    cancelSignal,
-  ]);
+  const deadline = createDeadlineSignal(opts.deadlineMs ?? DEFAULT_PHASE_DEADLINE_MS);
+  const phaseSignal = AbortSignal.any([deadline.signal, cancelSignal]);
   const apiCollected: PeerReaction[] = [];
   let reactionUsage = zeroUsage();
   const reactionErrors: Record<string, string> = {};
   const started = Date.now();
 
+  try {
   await Promise.all(
     reactors.map(async (reactor) => {
       const peers = completed.filter((c) => c.label !== reactor.label);
@@ -1377,6 +1392,9 @@ Rules:
       }
     })
   );
+  } finally {
+    deadline.clear();
+  }
 
   // Reload latest run from disk so concurrent updates (e.g. reveal toggle or manual native reactions) are never clobbered
   const latestRun = opts.store.loadRun(opts.runId) ?? run;
@@ -1717,10 +1735,8 @@ Return STRICT JSON ONLY with this exact shape:
   };
 
   const cancelSignal = getRunAbortSignal(run.id);
-  const phaseSignal = AbortSignal.any([
-    AbortSignal.timeout(opts.deadlineMs ?? DEFAULT_PHASE_DEADLINE_MS),
-    cancelSignal,
-  ]);
+  const deadline = createDeadlineSignal(opts.deadlineMs ?? DEFAULT_PHASE_DEADLINE_MS);
+  const phaseSignal = AbortSignal.any([deadline.signal, cancelSignal]);
   const started = Date.now();
   let totalUsage = zeroUsage();
 
@@ -1824,6 +1840,8 @@ Return STRICT JSON ONLY with this exact shape:
       opts.store.saveRun(latestRun);
     }
     throw err;
+  } finally {
+    deadline.clear();
   }
 }
 
