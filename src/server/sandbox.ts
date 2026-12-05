@@ -79,7 +79,7 @@ export function redactSecrets(text: string): string {
 
 /** True when a path lies inside a directory no candidate may ever read. */
 export function isProtectedPath(absolutePath: string): boolean {
-  const real = realOrNull(absolutePath) ?? path.resolve(absolutePath);
+  const real = resolveDeepestReal(absolutePath);
   return uniqueReal(policy.protectedReadPaths).some((prot) => isWithin(prot, real));
 }
 
@@ -297,6 +297,31 @@ function realOrNull(p: string): string | null {
     return fs.realpathSync(path.resolve(p));
   } catch {
     return null;
+  }
+}
+
+function resolveDeepestReal(p: string, hopsRemaining = 32): string {
+  const resolved = path.resolve(p);
+  const tail: string[] = [];
+  let cur = resolved;
+  while (true) {
+    const real = realOrNull(cur);
+    if (real) return tail.length ? path.join(real, ...tail.reverse()) : real;
+    if (hopsRemaining > 0) {
+      try {
+        if (fs.lstatSync(cur).isSymbolicLink()) {
+          const target = fs.readlinkSync(cur);
+          const resolvedTarget = path.resolve(path.dirname(cur), target);
+          const next = tail.length ? path.join(resolvedTarget, ...tail.reverse()) : resolvedTarget;
+          return resolveDeepestReal(next, hopsRemaining - 1);
+        }
+      } catch {
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return resolved;
+    tail.push(path.basename(cur));
+    cur = parent;
   }
 }
 

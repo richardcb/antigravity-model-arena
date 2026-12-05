@@ -381,17 +381,42 @@ test("document extractors do not import modules from the server's working direct
   }
 });
 
-test("packGroundingFiles refuses files inside the protected data directory", async () => {
+test("packGroundingFiles refuses files inside the protected data directory and reports skipped reasons", async () => {
   const layout = makeLayout();
   try {
     const allowed = path.join(layout.outside, "notes.md");
+    const envPath = path.join(layout.dataDir, ".env");
+    const missingProtected = path.join(layout.dataDir, "does-not-exist.md");
+    const missingOutside = path.join(layout.outside, "missing.md");
+    const liveProtectedLink = path.join(layout.outside, "link-to-env.md");
+    const danglingProtectedLink = path.join(layout.outside, "dangling-to-protected.md");
+    const danglingOutsideLink = path.join(layout.outside, "dangling-outside.md");
     fs.writeFileSync(allowed, "# fine to ground on");
-    const { files, packedText } = await packGroundingFiles(null, [path.join(layout.dataDir, ".env"), allowed]);
+    fs.symlinkSync(envPath, liveProtectedLink);
+    fs.symlinkSync(missingProtected, danglingProtectedLink);
+    fs.symlinkSync(missingOutside, danglingOutsideLink);
+    const { files, packedText, skippedFiles } = await packGroundingFiles(null, [
+      envPath,
+      missingProtected,
+      liveProtectedLink,
+      danglingProtectedLink,
+      missingOutside,
+      danglingOutsideLink,
+      allowed,
+    ]);
     assert.deepEqual(
       files.map((f) => path.basename(f.absolutePath)),
       ["notes.md"]
     );
     assert.doesNotMatch(packedText, /CANARY_DOTENV_VALUE_42/);
+    assert.deepEqual(skippedFiles, [
+      { path: envPath, reason: "protected" },
+      { path: missingProtected, reason: "protected" },
+      { path: liveProtectedLink, reason: "protected" },
+      { path: danglingProtectedLink, reason: "protected" },
+      { path: missingOutside, reason: "missing_or_not_file" },
+      { path: danglingOutsideLink, reason: "missing_or_not_file" },
+    ]);
   } finally {
     fs.rmSync(layout.root, { recursive: true, force: true });
   }

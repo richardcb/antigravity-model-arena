@@ -108,3 +108,16 @@ test("ui robustness: malformed state.exa never throws during renderApp", () => {
   assert.match(html, /data-exa-card/);
   assert.deepEqual(inspectHtml(html).unexpectedTags, []);
 });
+
+test("ui robustness: score-snapped judge verdict renders a visible, escaped note", () => {
+  const verdict = {
+    ...makeVerdict(),
+    recommendedBaseLabel: "Candidate B",
+    baseSnappedFromLabel: "Candidate A",
+  };
+  const st = stateWith(makeRun(verdict), "overview");
+  const html = renderApp(st, NOW);
+  assert.match(html, /data-base-snapped/);
+  assert.match(textOf(html), /Score-snapped base:.*A.*B/);
+  assert.deepEqual(inspectHtml(html).unexpectedTags, []);
+});

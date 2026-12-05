@@ -243,6 +243,11 @@ function summarizeRunForModel(run: ArenaRun, blind: boolean): string {
         `Summary: ${j.summary}`,
         `Convergence: ${j.convergenceNote}`
       );
+      if (j.baseSnappedFromLabel) {
+        lines.push(
+          `Note: the judge wrote its summary and grafts for ${j.baseSnappedFromLabel}, but scored ${j.recommendedBaseLabel} higher without citing a disqualifier, so the recommended base was snapped to ${j.recommendedBaseLabel} (and any self-grafts from ${j.recommendedBaseLabel} were dropped). Inspect both before locking a base.`
+        );
+      }
       if (isVerdictOlderThanReactions(latest)) {
         lines.push("Note: this verdict was scored before the current peer reactions were written. arena_run_judge scores against them.");
       }
@@ -612,7 +617,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
       },
     },
     async (args) => {
-      const { run, nativeGeminiSeat, skippedProviders } = await createArenaRun({
+      const { run, nativeGeminiSeat, skippedProviders, skippedContextFiles } = await createArenaRun({
         dataDir,
         store,
         title: args.title,
@@ -637,6 +642,32 @@ export function createArenaServer(cliDataDir?: string): McpServer {
         }).`,
         `Packed ${run.contextFiles.length} grounding file(s). Judge vendor: ${run.judgeProvider}.`,
       ];
+      if (skippedContextFiles.length) {
+        const protectedSkips = skippedContextFiles.filter((s) => s.reason === "protected");
+        const missingSkips = skippedContextFiles.filter((s) => s.reason === "missing_or_not_file");
+        const budgetSkips = skippedContextFiles.filter((s) => s.reason === "size_budget");
+        if (protectedSkips.length) {
+          lines.push(
+            `Warning: skipped ${protectedSkips.length} protected context_file(s) (${protectedSkips
+              .map((s) => `\`${s.path}\``)
+              .join(", ")}). Files inside protected paths (such as \`~/.gemini\` scratch/artifact dirs or the plugin data dir) cannot be packed via context_files; pass their text via reference_text or copy them into the workspace instead.`
+          );
+        }
+        if (missingSkips.length) {
+          lines.push(
+            `Warning: skipped ${missingSkips.length} missing or non-file context_file(s) (${missingSkips
+              .map((s) => `\`${s.path}\``)
+              .join(", ")}).`
+          );
+        }
+        if (budgetSkips.length) {
+          lines.push(
+            `Warning: skipped ${budgetSkips.length} context_file(s) after hitting the 120k total grounding character budget (${budgetSkips
+              .map((s) => `\`${s.path}\``)
+              .join(", ")}).`
+          );
+        }
+      }
       if (skippedProviders.length) {
         lines.push(
           `Left out (no API key): ${skippedProviders.join(", ")}. Tell the user they can add keys in the Keys & Models tab of the side pane.`

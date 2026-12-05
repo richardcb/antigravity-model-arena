@@ -397,37 +397,71 @@ print("\\n".join(out))`,
   return { text, truncated, kind };
 }
 
+export type SkippedGroundingReason = "protected" | "missing_or_not_file" | "size_budget";
+
+export interface SkippedGroundingFile {
+  path: string;
+  reason: SkippedGroundingReason;
+}
+
+type GatedGroundingPath =
+  | { ok: true; inputPath: string; absPath: string }
+  | { ok: false; skipped: SkippedGroundingFile };
+
+function gateGroundingPath(workspacePath: string | null, inputPath: string): GatedGroundingPath {
+  const absPath =
+    workspacePath && !path.isAbsolute(inputPath)
+      ? assertWithinRoot(workspacePath, inputPath)
+      : path.resolve(inputPath);
+  if (isProtectedPath(absPath)) {
+    return { ok: false, skipped: { path: inputPath, reason: "protected" } };
+  }
+  return { ok: true, inputPath, absPath };
+}
+
 export async function packGroundingFiles(
   workspacePath: string | null,
   filePaths: string[]
-): Promise<{ files: GroundingFileInfo[]; packedText: string }> {
+): Promise<{ files: GroundingFileInfo[]; packedText: string; skippedFiles: SkippedGroundingFile[] }> {
   const infos: GroundingFileInfo[] = [];
   const blocks: string[] = [];
+  const skippedFiles: SkippedGroundingFile[] = [];
   let totalChars = 0;
   const resolvedWorkspace =
     workspacePath && fs.existsSync(workspacePath) ? fs.realpathSync(path.resolve(workspacePath)) : null;
 
   for (const fp of filePaths) {
-    const abs =
-      workspacePath && !path.isAbsolute(fp)
-        ? assertWithinRoot(workspacePath, fp)
-        : path.resolve(fp);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-    // Keys and run state (hidden rubric, other seats' drafts) are never grounding material.
-    if (isProtectedPath(abs)) continue;
+    const entry = gateGroundingPath(workspacePath, fp);
+    if (!entry.ok) {
+      skippedFiles.push(entry.skipped);
+      continue;
+    }
+    const abs = entry.absPath;
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      skippedFiles.push({ path: fp, reason: "missing_or_not_file" });
+      continue;
+    }
+    if (totalChars >= MAX_TOTAL_PACKED_CHARS) {
+      skippedFiles.push({ path: fp, reason: "size_budget" });
+      continue;
+    }
     const stat = fs.statSync(abs);
+    const realAbs = fs.realpathSync(abs);
+    if (isProtectedPath(realAbs)) {
+      skippedFiles.push({ path: fp, reason: "protected" });
+      continue;
+    }
     const remaining = Math.max(2_000, MAX_TOTAL_PACKED_CHARS - totalChars);
-    if (totalChars >= MAX_TOTAL_PACKED_CHARS) break;
 
-    const extracted = await extractReadableFile(abs, Math.min(MAX_PACKED_FILE_CHARS, remaining));
+    const extracted = await extractReadableFile(realAbs, Math.min(MAX_PACKED_FILE_CHARS, remaining));
     const rel = resolvedWorkspace
-      ? path.relative(resolvedWorkspace, fs.realpathSync(abs))
+      ? path.relative(resolvedWorkspace, realAbs)
       : workspacePath
-      ? path.relative(workspacePath, abs)
-      : path.basename(abs);
+      ? path.relative(workspacePath, realAbs)
+      : path.basename(realAbs);
     infos.push({
       relativePath: rel,
-      absolutePath: abs,
+      absolutePath: realAbs,
       bytes: stat.size,
       kind: extracted.kind,
       truncated: extracted.truncated,
@@ -437,7 +471,7 @@ export async function packGroundingFiles(
     totalChars += block.length;
   }
 
-  return { files: infos, packedText: blocks.join("\n\n") };
+  return { files: infos, packedText: blocks.join("\n\n"), skippedFiles };
 }
 
 export function listDirectoryTree(

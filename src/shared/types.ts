@@ -229,6 +229,12 @@ export interface JudgeVerdict {
   judgeModel: string;
   recommendedBaseLabel: string;
   baseOverrideDisqualifier?: string;
+  /**
+   * Set when the judge requested a lower-scoring candidate without citing a substantive
+   * disqualifier and the harness snapped `recommendedBaseLabel` to the highest-scoring seat.
+   * Signals that `summary` and `suggestedGrafts` were authored against this originally requested base.
+   */
+  baseSnappedFromLabel?: string;
   summary: string;
   convergenceNote: string;
   candidateScores: JudgeCandidateScore[];

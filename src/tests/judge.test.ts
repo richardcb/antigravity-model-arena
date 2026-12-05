@@ -331,7 +331,109 @@ test("executeCrossJudge enforces base-vs-score consistency end-to-end and includ
     const verdict = updated.rounds[0].judgeVerdict!;
     assert.equal(verdict.recommendedBaseLabel, "Candidate A");
     assert.equal(verdict.baseOverrideDisqualifier, undefined);
+    assert.equal(verdict.baseSnappedFromLabel, "Candidate B");
     assert.match(capturedUserPrompt, /\bjson\b/i);
+  } finally {
+    globalThis.fetch = origFetch;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("executeCrossJudge drops self-grafts when base is snapped or explicitly chosen", async () => {
+  const dataDir = mkTmp("arena-judge-selfgraft-");
+  const store = new RunStore(dataDir);
+  const origFetch = globalThis.fetch;
+  try {
+    saveApiKeys(dataDir, { anthropic: "sk-ant-mock", openai: "sk-oai-mock", xai: "xai-mock" });
+    const { run } = await createArenaRun({
+      dataDir,
+      store,
+      title: "Judge Self-Graft Test",
+      task: "Compare architectures.",
+      rubric: [{ name: "Rigor", description: "Thoroughness" }],
+      providers: ["anthropic", "openai", "xai"],
+      includeNativeGemini: false,
+    });
+    for (const c of run.rounds[0].candidates) {
+      c.status = "completed";
+      c.response = `Proposal from ${c.label}.`;
+    }
+    store.saveRun(run);
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                recommendedBaseLabel: "Candidate B",
+                baseOverrideDisqualifier: null,
+                summary: "Candidate B is clearest.",
+                convergenceNote: "Close call.",
+                candidateScores: [
+                  { label: "Candidate A", scores: { c1: 3 }, strengths: ["a"], weaknesses: [] },
+                  { label: "Candidate B", scores: { c1: 4 }, strengths: ["b"], weaknesses: [] },
+                  { label: "Candidate C", scores: { c1: 5 }, strengths: ["c"], weaknesses: [] },
+                ],
+                suggestedGrafts: [
+                  { fromLabel: "Candidate C", idea: "Port C's tables onto B", why: "Better numbers" },
+                  { fromLabel: "Candidate A", idea: "Port A's checklist", why: "Practical rollout" },
+                ],
+              }),
+            },
+          ],
+          usage: { input_tokens: 500, output_tokens: 200 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )) as typeof fetch;
+
+    const snappedRun = await executeCrossJudge({ dataDir, store, runId: run.id, judgeProvider: "anthropic" });
+    const snapped = snappedRun.rounds[0].judgeVerdict!;
+    assert.equal(snapped.recommendedBaseLabel, "Candidate C");
+    assert.equal(snapped.baseSnappedFromLabel, "Candidate B");
+    assert.deepEqual(
+      snapped.suggestedGrafts.map((g) => g.fromLabel),
+      ["Candidate A"],
+      "self-graft from Candidate C onto snapped base Candidate C must be dropped"
+    );
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                recommendedBaseLabel: "Candidate C",
+                baseOverrideDisqualifier: null,
+                summary: "Candidate C wins cleanly.",
+                convergenceNote: "Aligned.",
+                candidateScores: [
+                  { label: "Candidate A", scores: { c1: 3 }, strengths: ["a"], weaknesses: [] },
+                  { label: "Candidate B", scores: { c1: 4 }, strengths: ["b"], weaknesses: [] },
+                  { label: "Candidate C", scores: { c1: 5 }, strengths: ["c"], weaknesses: [] },
+                ],
+                suggestedGrafts: [
+                  { fromLabel: "Candidate C", idea: "Self graft should vanish", why: "Oops" },
+                  { fromLabel: "Candidate B", idea: "Port B's matrix", why: "Useful" },
+                ],
+              }),
+            },
+          ],
+          usage: { input_tokens: 500, output_tokens: 200 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )) as typeof fetch;
+
+    const cleanRun = await executeCrossJudge({ dataDir, store, runId: run.id, judgeProvider: "anthropic" });
+    const clean = cleanRun.rounds[0].judgeVerdict!;
+    assert.equal(clean.recommendedBaseLabel, "Candidate C");
+    assert.equal(clean.baseSnappedFromLabel, undefined);
+    assert.deepEqual(
+      clean.suggestedGrafts.map((g) => g.fromLabel),
+      ["Candidate B"]
+    );
   } finally {
     globalThis.fetch = origFetch;
     fs.rmSync(dataDir, { recursive: true, force: true });

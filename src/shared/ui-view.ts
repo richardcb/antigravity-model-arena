@@ -481,6 +481,7 @@ function normVerdict(v: unknown): JudgeVerdict | null {
     judgeModel: toText(j.judgeModel),
     recommendedBaseLabel: toText(j.recommendedBaseLabel),
     baseOverrideDisqualifier: optStr(j.baseOverrideDisqualifier),
+    baseSnappedFromLabel: optStr(j.baseSnappedFromLabel),
     summary: toText(j.summary),
     convergenceNote: toText(j.convergenceNote),
     candidateScores: arr(j.candidateScores).map((s) => {
@@ -1547,6 +1548,15 @@ function renderOverview(state: ViewState, nowMs: number): string {
         ${
           isVerdictOlderThanReactions(round)
             ? `<div class="tiny paraphrase-note" role="note" data-stale-verdict>Scored before the current peer reactions were written. Re-run to score against them.</div>`
+            : ""
+        }
+        ${
+          verdict.baseSnappedFromLabel
+            ? `<div class="tiny paraphrase-note" role="note" data-base-snapped>Score-snapped base: the judge wrote its summary and grafts for ${esc(
+                shortSeatName(verdict.baseSnappedFromLabel)
+              )}, but scored ${esc(
+                shortSeatName(verdict.recommendedBaseLabel)
+              )} higher without citing a disqualifier (any self-grafts were dropped).</div>`
             : ""
         }
         <p class="judge-summary"><strong>${esc(shortSeatName(verdict.recommendedBaseLabel))}</strong> — ${esc(verdict.summary)}</p>

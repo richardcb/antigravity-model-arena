@@ -6,7 +6,12 @@ import { extractSeedUrls } from "./exa.js";
 import { runProviderCompletion } from "./providers.js";
 import { RunStore } from "./storage.js";
 import { configureSandbox } from "./sandbox.js";
-import { listCandidateArtifacts, packGroundingFiles, writeFileExclusive } from "./workspace-tools.js";
+import {
+  listCandidateArtifacts,
+  packGroundingFiles,
+  writeFileExclusive,
+  type SkippedGroundingFile,
+} from "./workspace-tools.js";
 import type {
   ApiProviderId,
   ArenaMode,
@@ -568,6 +573,7 @@ export async function createArenaRun(opts: {
   nativeGeminiSeat: CandidateResult | null;
   /** Providers that were requested or enabled but have no API key, so got no seat. */
   skippedProviders: ApiProviderId[];
+  skippedContextFiles: SkippedGroundingFile[];
 }> {
   const cfg = loadConfig(opts.dataDir);
   const webSearch = opts.webSearch === true;
@@ -621,7 +627,10 @@ export async function createArenaRun(opts: {
     judgeOrder.find((p) => p !== "gemini" && getApiKey(opts.dataDir, p).key !== null) ?? "anthropic";
 
   applySandboxPolicy(opts.dataDir, cfg.allowUnsandboxedPython === true);
-  const { files, packedText } = await packGroundingFiles(workspacePath, opts.contextFiles ?? []);
+  const { files, packedText, skippedFiles: skippedContextFiles } = await packGroundingFiles(
+    workspacePath,
+    opts.contextFiles ?? []
+  );
   const runId = opts.store.generateRunId(opts.title);
 
   const seats: Array<{ provider: ProviderId; model: string }> = activeApiProviders.map((p) => ({
@@ -699,7 +708,7 @@ export async function createArenaRun(opts: {
   }
 
   const nativeGeminiSeat = candidates.find((c) => c.provider === "gemini-native") ?? null;
-  return { run, packedGrounding: packedText, nativeGeminiSeat, skippedProviders };
+  return { run, packedGrounding: packedText, nativeGeminiSeat, skippedProviders, skippedContextFiles };
 }
 
 export function loadSavedGrounding(store: RunStore, runId: string): string {
@@ -1545,7 +1554,11 @@ export function validateJudgeScores(
   });
 }
 
-function sanitizeGrafts(raw: unknown, validLabels: Set<string>): JudgeGraftSuggestion[] {
+function sanitizeGrafts(
+  raw: unknown,
+  validLabels: Set<string>,
+  excludeBaseLabel?: string
+): JudgeGraftSuggestion[] {
   if (!Array.isArray(raw)) return [];
   const out: JudgeGraftSuggestion[] = [];
   for (const item of raw) {
@@ -1554,6 +1567,7 @@ function sanitizeGrafts(raw: unknown, validLabels: Set<string>): JudgeGraftSugge
     const fromLabel = typeof g.fromLabel === "string" ? g.fromLabel.trim() : "";
     const idea = typeof g.idea === "string" ? g.idea.trim() : "";
     if (!validLabels.has(fromLabel) || !idea) continue;
+    if (excludeBaseLabel && fromLabel === excludeBaseLabel) continue;
     out.push({ fromLabel, idea: idea.slice(0, 600), why: typeof g.why === "string" ? g.why.trim().slice(0, 600) : "" });
     if (out.length >= 6) break;
   }
@@ -1702,7 +1716,7 @@ async function runCrossJudge(opts: {
 
   const systemPrompt = `You are a strict, blinded technical & analytical judge evaluating anonymous candidates against a rubric.
 You do NOT know which model produced which candidate. Grade strictly criterion-by-criterion (1 = poor, 3 = solid, 5 = exceptional), pick the single strongest base for a maintainer/operator to build on, and identify 1-2 specific high-value ideas ("grafts") from losing candidates worth folding into the base.
-Consistency rule: recommendedBaseLabel MUST be a candidate with the highest total rubric score (break ties in favor of the strongest base). You may ONLY pick a lower-scoring candidate if every higher-scoring candidate has an explicit disqualifier (e.g., severe truncation/incomplete deliverable, wrong core calculations, or critical legal/safety flaw), in which case you MUST explain it in "baseOverrideDisqualifier" (otherwise omit it or set it to null).
+Consistency rule: recommendedBaseLabel MUST be a candidate with the highest total rubric score (break ties in favor of the strongest base). You may ONLY pick a lower-scoring candidate if every higher-scoring candidate has an explicit disqualifier (e.g., severe truncation/incomplete deliverable, wrong core calculations, or critical legal/safety flaw), in which case you MUST explain it in "baseOverrideDisqualifier" (otherwise omit it or set it to null). Every suggestedGraft MUST come from a losing candidate (fromLabel !== recommendedBaseLabel), and your summary and suggestedGrafts MUST match recommendedBaseLabel.
 Note: if a candidate excerpt ends with a "[clipped by harness ...]" notice, that is a review display cap, NOT candidate truncation.
 ${untrustedBlockRules(nonce)}
 The task and the grading rubric appear only in the sections titled "Original Task" and "Grading Rubric" before the first candidate block. Score every candidate (${completedLabels.join(", ")}) on every criterion (${run.rubric.map((r) => r.id).join(", ")}) with an integer from 1 to 5.
@@ -1787,12 +1801,18 @@ Return STRICT JSON ONLY with this exact shape:
     }
     const { completion: res, parsed, candidateScores } = attempt;
 
+    const requestedLabel =
+      typeof parsed.recommendedBaseLabel === "string" ? parsed.recommendedBaseLabel.trim() : undefined;
     const baseResolution = resolveRecommendedBaseLabel({
-      requestedLabel: typeof parsed.recommendedBaseLabel === "string" ? parsed.recommendedBaseLabel.trim() : undefined,
+      requestedLabel,
       disqualifier: typeof parsed.baseOverrideDisqualifier === "string" ? parsed.baseOverrideDisqualifier : undefined,
       candidateScores,
       completedLabels,
     });
+    const baseSnappedFromLabel =
+      requestedLabel && validLabels.has(requestedLabel) && requestedLabel !== baseResolution.recommendedBaseLabel
+        ? requestedLabel
+        : undefined;
 
     const verdict: JudgeVerdict = {
       judgeProvider,
@@ -1801,10 +1821,11 @@ Return STRICT JSON ONLY with this exact shape:
       ...(baseResolution.baseOverrideDisqualifier
         ? { baseOverrideDisqualifier: baseResolution.baseOverrideDisqualifier }
         : {}),
+      ...(baseSnappedFromLabel ? { baseSnappedFromLabel } : {}),
       summary: typeof parsed.summary === "string" ? parsed.summary.slice(0, 2000) : "",
       convergenceNote: typeof parsed.convergenceNote === "string" ? parsed.convergenceNote.slice(0, 1000) : "",
       candidateScores,
-      suggestedGrafts: sanitizeGrafts(parsed.suggestedGrafts, validLabels),
+      suggestedGrafts: sanitizeGrafts(parsed.suggestedGrafts, validLabels, baseResolution.recommendedBaseLabel),
       usage: totalUsage,
       durationMs: Date.now() - started,
       createdAt: new Date().toISOString(),

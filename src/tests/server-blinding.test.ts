@@ -516,3 +516,67 @@ test("web_search gating, warnings, EXA_API_KEY isolation, hidden Exa cost while 
     fs.rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test("arena_create_run warns explicitly on skipped protected/missing context_files and arena_get_run flags score-snapped judge base", async () => {
+  const dataDir = mkTmp("arena-skip-snap-");
+  const wsDir = mkTmp("arena-skip-snap-ws-");
+  saveApiKeys(dataDir, { anthropic: "sk-ant-mock", openai: "sk-oai-mock" });
+  const protectedBrief = path.join(dataDir, "scratch-brief.md");
+  fs.writeFileSync(protectedBrief, "# secret scratch brief");
+  const missingFile = path.join(wsDir, "nope.md");
+
+  const { client, close } = await connect(dataDir);
+  try {
+    const created = await client.callTool({
+      name: "arena_create_run",
+      arguments: {
+        title: "Protected Context Warning",
+        task: "Compare two database platforms.",
+        rubric: [
+          { name: "Accuracy", description: "Factual precision" },
+          { name: "Clarity", description: "Decision quality" },
+        ],
+        mode: "grounded",
+        context_files: [protectedBrief, missingFile],
+        include_native_gemini: false,
+      },
+    });
+    const createdText = textOf(created);
+    assert.match(createdText, /Packed 0 grounding file\(s\)/);
+    assert.match(createdText, /Warning: skipped 1 protected context_file\(s\).*reference_text/i);
+    assert.match(createdText, /Warning: skipped 1 missing or non-file context_file\(s\)/i);
+
+    const runId = /Created Arena run `([^`]+)`/.exec(createdText)![1];
+    const store = new RunStore(dataDir);
+    const run = store.loadRun(runId)!;
+    run.status = "ready";
+    run.rounds[0].judgeVerdict = {
+      judgeProvider: "anthropic",
+      judgeModel: "claude-sonnet-5-5",
+      recommendedBaseLabel: "Candidate B",
+      baseSnappedFromLabel: "Candidate A",
+      summary: "Candidate A was preferred in prose.",
+      convergenceNote: "Close call.",
+      candidateScores: [
+        { label: "Candidate A", scores: { crit_1: 4, crit_2: 4 }, totalScore: 8, strengths: [], weaknesses: [] },
+        { label: "Candidate B", scores: { crit_1: 5, crit_2: 5 }, totalScore: 10, strengths: [], weaknesses: [] },
+      ],
+      suggestedGrafts: [],
+      usage: { inputTokens: 100, outputTokens: 50, estimatedCostUsd: 0.01 },
+      durationMs: 1000,
+      createdAt: new Date().toISOString(),
+    };
+    store.saveRun(run);
+
+    const summaryText = textOf(await client.callTool({ name: "arena_get_run", arguments: { run_id: runId } }));
+    assert.match(
+      summaryText,
+      /Note: the judge wrote its summary and grafts for Candidate A, but scored Candidate B higher without citing a disqualifier/
+    );
+    assert.doesNotMatch(summaryText, /gpt-5\.4/i);
+  } finally {
+    await close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
