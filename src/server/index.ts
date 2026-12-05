@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   PRICES_AS_OF,
   getDotEnvPath,
+  getExaStatus,
   getProviderStatuses,
   loadConfig,
   lookupModelPrice,
@@ -33,7 +34,7 @@ import {
 import { discoverProviderModels } from "./providers.js";
 import { getPythonSandboxStatus } from "./sandbox.js";
 import { RunStore } from "./storage.js";
-import type { ApiProviderId, ArenaRun, CandidateResult } from "../shared/types.js";
+import type { ApiProviderId, ArenaRound, ArenaRun, CandidateResult } from "../shared/types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = "ui://arena/app.html";
@@ -144,14 +145,42 @@ function seatElapsedMs(c: CandidateResult): number {
   return Number.isFinite(started) ? Math.max(0, Date.now() - started) : c.durationMs;
 }
 
+export function detectTotalWebSearchFailure(run: ArenaRun, round: ArenaRound | undefined): string | null {
+  if (!run.webSearch || !round || round.cancelledAt) return null;
+  const apiSeats = round.candidates.filter((c) => c.provider !== "gemini-native");
+  if (!apiSeats.length) return null;
+  const settled = apiSeats.filter((c) => c.status === "completed" || c.status === "failed");
+  if (!settled.length) return null;
+  const allSettled = settled.length === apiSeats.length;
+  const authErr = settled.map((c) => c.webSearchSummary?.authOrQuotaError).find(Boolean);
+  const allAttemptedZeroSucceeded =
+    allSettled &&
+    settled.every((c) => (c.webSearchSummary?.attempted ?? 0) > 0 && (c.webSearchSummary?.succeeded ?? 0) === 0);
+  const zeroSucceededOverall =
+    allSettled && settled.every((c) => (c.webSearchSummary?.succeeded ?? 0) === 0);
+  if (authErr && zeroSucceededOverall) {
+    return `Warning: Web search failed on all seats (${authErr} — check EXA_API_KEY / credits in Keys & Models). Answers below were written without live web sources.`;
+  }
+  if (authErr) {
+    return `Warning: Web search hit an auth or billing error (${authErr} — check EXA_API_KEY / credits in Keys & Models). Some seats may have answered without live web sources.`;
+  }
+  if (allAttemptedZeroSucceeded) {
+    const totalAttempts = settled.reduce((n, c) => n + (c.webSearchSummary?.attempted ?? 0), 0);
+    return `Warning: Web search failed on all seats (0/${totalAttempts} requests succeeded). Answers below were written without live web sources.`;
+  }
+  return null;
+}
+
 function summarizeRunForModel(run: ArenaRun, blind: boolean): string {
   const latest = run.rounds[run.rounds.length - 1];
   const lines: string[] = [
     `## Arena Run: ${run.title} (${run.id})`,
-    `Mode: ${run.mode} | Status: ${run.status} | Round: ${run.rounds.length} | Est. Cost: $${run.totalEstimatedCostUsd.toFixed(4)}`,
+    `Mode: ${run.mode}${run.webSearch ? " | Web search: on" : ""} | Status: ${run.status} | Round: ${run.rounds.length} | Est. Cost: $${run.totalEstimatedCostUsd.toFixed(4)}`,
   ];
   const guidance = statusGuidance(run);
   if (guidance) lines.push(guidance);
+  const webFailWarning = detectTotalWebSearchFailure(run, latest);
+  if (webFailWarning) lines.push(webFailWarning);
   if (run.workspacePath) lines.push(`Workspace (read-only): ${run.workspacePath}`);
 
   if (latest) {
@@ -262,6 +291,7 @@ function buildAppState(dataDir: string, store: RunStore, run: ArenaRun | null) {
     liveProgress: run ? getSeatProgress(run.id, run.rounds.length - 1) : {},
     runs: store.listRuns(30),
     providers: getProviderStatuses(dataDir),
+    exa: getExaStatus(dataDir),
     config: loadConfig(dataDir),
     dotEnvPath: getDotEnvPath(dataDir),
     pythonSandbox: getPythonSandboxStatus(),
@@ -513,9 +543,17 @@ export function createArenaServer(cliDataDir?: string): McpServer {
     },
     async () => {
       const statuses = getProviderStatuses(dataDir);
+      const exa = getExaStatus(dataDir);
       const cfg = loadConfig(dataDir);
       const runs = store.listRuns(10);
       const sandbox = getPythonSandboxStatus();
+      const exaLine = exa.configured
+        ? exa.enabled
+          ? `Exa web search: enabled (${exa.source})`
+          : `Exa web search: disabled (slider off; key ${exa.source})`
+        : exa.enabled
+        ? "Exa web search: not configured (slider on, missing key)"
+        : "Exa web search: not configured (missing key)";
       const lines = [
         "## Model Arena Status",
         `Keys file: \`${getDotEnvPath(dataDir)}\` (mode 0600)`,
@@ -530,6 +568,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
           return `- **${s.provider}**: ${s.configured ? `ready (${s.source})` : "MISSING KEY"} · model: \`${s.model}\`${s.effort ? ` (${s.effort})` : ""} · ${s.enabled ? "enabled" : "disabled"}${priceNote}`;
         }),
         "",
+        exaLine,
         `Python analysis tool (tools mode): ${sandbox.available ? sandbox.detail : `DISABLED — ${sandbox.detail}. Candidates can still read and search files.`}`,
         `Cost figures are estimates from a price table dated ${PRICES_AS_OF}.`,
         `Recent runs: ${runs.length}`,
@@ -562,6 +601,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
           .max(6)
           .describe("2-6 gradeable criteria (3-6 recommended) held back from candidates and shown only to the cross-judge and coordinator."),
         mode: z.enum(["grounded", "tools"]).optional().describe("'grounded' packs context_files; 'tools' mounts workspace_path read-only with file/search/Python tools."),
+        web_search: z.boolean().optional().describe("Enable shared web search tools (web_search, web_get_contents) for all API seats. Requires the Exa slider enabled + EXA_API_KEY configured in Settings. Off by default."),
         workspace_path: z.string().optional().describe("Absolute path to local folder, dataset directory, or git repo (mounted read-only)."),
         context_files: z.array(z.string()).optional().describe("Optional list of files (relative to workspace_path or absolute) to pack into shared grounding."),
         reference_text: z.string().optional().describe("Optional extra shared context or notes."),
@@ -579,6 +619,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
         task: args.task,
         rubric: args.rubric,
         mode: args.mode,
+        webSearch: args.web_search,
         workspacePath: args.workspace_path,
         contextFiles: args.context_files,
         referenceText: args.reference_text,
@@ -607,9 +648,19 @@ export function createArenaServer(cliDataDir?: string): McpServer {
           `Warning: the text the candidates will see contains ${metaTerms.map((t) => `"${t}"`).join(", ")}. If those words describe this comparison rather than the user's subject matter, create the run again with a task written in the user's own voice.`
         );
       }
-      if (run.mode === "tools" && !getPythonSandboxStatus().available) {
+      if (run.mode === "tools" && run.workspacePath !== null && !getPythonSandboxStatus().available) {
         lines.push(
           `Note: the Python analysis tool is disabled on this machine (${getPythonSandboxStatus().detail}); candidates can read and search files only.`
+        );
+      }
+      if (run.webSearch && run.workspacePath) {
+        lines.push(
+          `Warning: web_search is enabled alongside a local workspace. Search queries go to the external web search service, and web_get_contents is restricted to URLs returned by web_search or present in the brief.`
+        );
+      }
+      if (run.webSearch && nativeGeminiSeat) {
+        lines.push(
+          `Note: the native Gemini fallback seat uses Antigravity's own tools rather than the server's shared web search tools. Configure GEMINI_API_KEY in Keys & Models for strict search parity across all seats.`
         );
       }
       if (nativeGeminiSeat) {
@@ -1082,6 +1133,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
         openai: z.string().optional(),
         xai: z.string().optional(),
         gemini: z.string().optional(),
+        exa: z.string().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -1093,6 +1145,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
           saved: res.saved,
           cleared: res.cleared,
           providers: getProviderStatuses(dataDir),
+          exa: getExaStatus(dataDir),
         },
       };
     }
@@ -1125,6 +1178,7 @@ export function createArenaServer(cliDataDir?: string): McpServer {
         maxToolTurns: z.number().int().min(1).max(25).optional(),
         stragglerGraceSeconds: z.number().int().min(0).max(600).optional(),
         allowUnsandboxedPython: z.boolean().optional(),
+        exaEnabled: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -1166,12 +1220,14 @@ export function createArenaServer(cliDataDir?: string): McpServer {
         maxToolTurns: args.maxToolTurns ?? cur.maxToolTurns,
         stragglerGraceSeconds: args.stragglerGraceSeconds ?? cur.stragglerGraceSeconds,
         allowUnsandboxedPython: args.allowUnsandboxedPython ?? cur.allowUnsandboxedPython,
+        exaEnabled: args.exaEnabled ?? cur.exaEnabled,
       });
       return {
         content: [{ type: "text", text: "Config saved." }],
         structuredContent: {
           config: next,
           providers: getProviderStatuses(dataDir),
+          exa: getExaStatus(dataDir),
         },
       };
     }

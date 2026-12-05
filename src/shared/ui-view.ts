@@ -14,14 +14,17 @@ import type {
   ArenaRun,
   CandidateResult,
   ClaimGroupBucket,
+  ExaStatus,
   GroundingFileInfo,
   JudgeVerdict,
   ProviderId,
   ProviderStatus,
   ReactionType,
   ReasoningEffort,
+  RetrievedUrl,
   RunSummary,
   SeatLiveProgress,
+  WebSearchSummary,
 } from "./types.js";
 
 export type TabId = "overview" | "claims" | "candidates" | "settings";
@@ -44,6 +47,10 @@ export interface ProviderDraft {
  */
 export interface SettingsDraft {
   providers: Record<ApiProviderId, ProviderDraft>;
+  /** Typed-but-unsaved Exa API key (write-only). */
+  exaKey: string;
+  /** Master Exa web search toggle in Settings. */
+  exaEnabled: boolean;
   defaultJudgeProvider: ApiProviderId;
   defaultMode: ArenaMode;
   defaultRunReactions: boolean;
@@ -80,6 +87,8 @@ export function draftFromConfig(cfg: ArenaConfig | null, providers: ProviderStat
   }
   return {
     providers: prov,
+    exaKey: "",
+    exaEnabled: cfg?.exaEnabled === true,
     defaultJudgeProvider: JUDGE_PROVIDERS.includes(cfg?.defaultJudgeProvider as ApiProviderId)
       ? (cfg!.defaultJudgeProvider as ApiProviderId)
       : "anthropic",
@@ -96,10 +105,20 @@ export function draftFromConfig(cfg: ArenaConfig | null, providers: ProviderStat
 
 /**
  * Applies one form event to the draft. `field` is the element's data-draft attribute:
- * "key:<p>", "model:<p>", "effort:<p>", "enabled:<p>", or a top-level default name.
+ * "key:<p>", "model:<p>", "effort:<p>", "enabled:<p>", "key:exa", "exaEnabled", or a top-level default name.
  * Returns true if the draft changed.
  */
 export function applyDraftInput(draft: SettingsDraft, field: string, value: string | boolean): boolean {
+  if (field === "key:exa") {
+    draft.exaKey = String(value);
+    draft.dirty = true;
+    return true;
+  }
+  if (field === "exaEnabled") {
+    draft.exaEnabled = Boolean(value);
+    draft.dirty = true;
+    return true;
+  }
   const [kind, provider] = field.split(":") as [string, ApiProviderId | undefined];
   if (provider !== undefined) {
     if (!API_PROVIDERS.includes(provider)) return false;
@@ -128,12 +147,14 @@ export function applyDraftInput(draft: SettingsDraft, field: string, value: stri
 }
 
 /** Keys typed into the draft (trimmed, non-empty only), in the shape app_save_keys expects. */
-export function draftKeyUpdates(draft: SettingsDraft): Partial<Record<ApiProviderId, string>> {
-  const out: Partial<Record<ApiProviderId, string>> = {};
+export function draftKeyUpdates(draft: SettingsDraft): Partial<Record<ApiProviderId | "exa", string>> {
+  const out: Partial<Record<ApiProviderId | "exa", string>> = {};
   for (const p of API_PROVIDERS) {
     const k = draft.providers[p].key.trim();
     if (k) out[p] = k;
   }
+  const exaKey = draft.exaKey.trim();
+  if (exaKey) out.exa = exaKey;
   return out;
 }
 
@@ -162,6 +183,7 @@ export function draftConfigPayload(draft: SettingsDraft): Record<string, string 
     blindAssistant: draft.blindAssistant,
     stragglerGraceSeconds: parseGraceSeconds(draft.stragglerGraceSeconds),
     allowUnsandboxedPython: draft.allowUnsandboxedPython,
+    exaEnabled: draft.exaEnabled,
   };
 }
 
@@ -169,6 +191,7 @@ export interface ViewState {
   activeRun: ArenaRun | null;
   runs: RunSummary[];
   providers: ProviderStatus[];
+  exa: ExaStatus;
   config: ArenaConfig | null;
   dotEnvPath: string;
   tab: TabId;
@@ -219,6 +242,7 @@ export function createInitialViewState(): ViewState {
     activeRun: null,
     runs: [],
     providers: [],
+    exa: { configured: false, source: "missing", enabled: false },
     config: null,
     dotEnvPath: "",
     tab: "overview",
@@ -250,7 +274,7 @@ export function createInitialViewState(): ViewState {
 }
 
 // ── Authentic Brand & UI Inline SVGs ─────────────────────────────────
-export const BRAND_SVGS: Record<ProviderId | "blind" | "refresh" | "lock" | "file", string> = {
+export const BRAND_SVGS: Record<ProviderId | "blind" | "refresh" | "lock" | "file" | "search", string> = {
   anthropic:
     '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M13.83 4.5h3.15L22 19.5h-3.15l-1.05-3.45h-4.95L11.8 19.5H8.65L13.83 4.5zm.07 9.15h3.05l-1.52-5.02-1.53 5.02zM2 19.5L7.18 4.5h3.12L5.12 19.5H2z" fill="#D97757"/></svg>',
   openai:
@@ -269,6 +293,8 @@ export const BRAND_SVGS: Record<ProviderId | "blind" | "refresh" | "lock" | "fil
     '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2" stroke="currentColor" stroke-width="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   file:
     '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" stroke="currentColor" stroke-width="1.8"/><path d="M14 2v6h6" stroke="currentColor" stroke-width="1.8"/></svg>',
+  search:
+    '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="M20 20l-4.2-4.2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
 };
 
 function iconHtml(key: keyof typeof BRAND_SVGS, small = false): string {
@@ -369,6 +395,7 @@ function normCandidate(v: unknown, idx: number): CandidateResult {
     }),
     toolTrace: arr(c.toolTrace).map((t) => {
       const o = obj(t);
+      const costUsd = optNum(o.costUsd);
       return {
         turn: num(o.turn),
         tool: toText(o.tool),
@@ -376,6 +403,7 @@ function normCandidate(v: unknown, idx: number): CandidateResult {
         ok: o.ok !== false,
         durationMs: num(o.durationMs),
         error: optStr(o.error),
+        ...(costUsd !== undefined ? { costUsd } : {}),
       };
     }),
     turnMetrics: Array.isArray(c.turnMetrics)
@@ -403,6 +431,32 @@ function normCandidate(v: unknown, idx: number): CandidateResult {
   };
   // Newer servers flag answers cut off at the output-token limit (optional field).
   if (c.truncated === true) out.truncated = true;
+  if (Array.isArray(c.retrievedUrls)) {
+    const urls: RetrievedUrl[] = c.retrievedUrls
+      .map((u) => {
+        const o = obj(u);
+        const url = toText(o.url).trim();
+        if (!url) return null;
+        const publishedDate = optStr(o.publishedDate);
+        return {
+          url,
+          ...(publishedDate ? { publishedDate } : {}),
+          read: o.read === true,
+        };
+      })
+      .filter((u): u is RetrievedUrl => u !== null);
+    out.retrievedUrls = urls;
+  }
+  if (c.webSearchSummary && typeof c.webSearchSummary === "object" && !Array.isArray(c.webSearchSummary)) {
+    const ws = obj(c.webSearchSummary);
+    const authOrQuotaError = optStr(ws.authOrQuotaError);
+    const summary: WebSearchSummary = {
+      attempted: num(ws.attempted),
+      succeeded: num(ws.succeeded),
+      ...(authOrQuotaError ? { authOrQuotaError } : {}),
+    };
+    out.webSearchSummary = summary;
+  }
   return out;
 }
 
@@ -496,6 +550,7 @@ function normRound(v: unknown, idx: number): ArenaRound {
       : {}),
     reactionErrors: Object.keys(reactionErrors).length ? reactionErrors : undefined,
     ...(typeof r.judgeError === "string" && r.judgeError ? { judgeError: r.judgeError } : {}),
+    ...(typeof r.cancelledAt === "string" && r.cancelledAt ? { cancelledAt: r.cancelledAt } : {}),
   };
 }
 
@@ -533,8 +588,18 @@ export function normalizeRun(v: unknown): ArenaRun | null {
     judgeProvider: oneOf(r.judgeProvider, ["anthropic", "openai", "xai", "gemini"] as const, "anthropic"),
     revealed: Boolean(r.revealed),
     status: oneOf(r.status, RUN_STATUSES, "ready") as ArenaRun["status"],
+    ...(r.webSearch === true ? { webSearch: true } : {}),
     rounds: arr(r.rounds).map(normRound),
     totalEstimatedCostUsd: num(r.totalEstimatedCostUsd),
+  };
+}
+
+export function normalizeExaStatus(v: unknown): ExaStatus {
+  const o = obj(v);
+  return {
+    configured: Boolean(o.configured),
+    source: oneOf(o.source, ["env", "dotenv", "missing"] as const, "missing"),
+    enabled: Boolean(o.enabled),
   };
 }
 
@@ -804,6 +869,31 @@ export const plainTextDeps: ViewDeps = {
 
 export const defaultViewDeps: ViewDeps = plainTextDeps;
 
+function webSearchFailureWarning(run: ArenaRun | null, round: ArenaRound | null): string | null {
+  if (!run?.webSearch || !round || round.cancelledAt) return null;
+  const apiSeats = round.candidates.filter((c) => c.provider !== "gemini-native");
+  if (!apiSeats.length) return null;
+  const settled = apiSeats.filter((c) => c.status === "completed" || c.status === "failed");
+  if (!settled.length) return null;
+  const allSettled = settled.length === apiSeats.length;
+  const authErr = settled.map((c) => c.webSearchSummary?.authOrQuotaError).find(Boolean);
+  const allAttemptedZeroSucceeded =
+    allSettled &&
+    settled.every((c) => (c.webSearchSummary?.attempted ?? 0) > 0 && (c.webSearchSummary?.succeeded ?? 0) === 0);
+  const zeroSucceededOverall =
+    allSettled && settled.every((c) => (c.webSearchSummary?.succeeded ?? 0) === 0);
+  if (authErr && zeroSucceededOverall) {
+    return `Web search failed on all seats (${authErr} — check EXA_API_KEY / credits in Keys). Answers below were written without live web sources.`;
+  }
+  if (authErr) {
+    return `Web search hit an auth or billing error (${authErr} — check EXA_API_KEY / credits in Keys). Some seats may have answered without live web sources.`;
+  }
+  if (allAttemptedZeroSucceeded) {
+    return "Web search failed on all seats. Answers below were written without live web sources.";
+  }
+  return null;
+}
+
 // ── Render signature (skip identical re-renders) ─────────────────────
 export function computeSignature(state: ViewState, nowMs = 0): string {
   const run = state.activeRun;
@@ -818,6 +908,9 @@ export function computeSignature(state: ViewState, nowMs = 0): string {
     live: state.liveProgress,
     osSandbox: state.osSandbox,
     blindAssistant: state.config?.blindAssistant,
+    exa: state.exa,
+    webSearch: Boolean(run?.webSearch),
+    webSearchWarn: webSearchFailureWarning(run, round) ?? "",
     tab: state.tab,
     claimFilter: state.claimFilter,
     selCand: state.selectedCandidateLabel,
@@ -1058,7 +1151,10 @@ function renderRaceLanes(state: ViewState, run: ArenaRun, round: ArenaRound, now
       </div>
       <div class="metric-block right">
         <span class="metric-label">Round ${round.roundIndex + 1}</span>
-        <span class="pill">${run.mode === "tools" ? "Tools Mode" : "Grounded"}</span>
+        <div class="row-right">
+          <span class="pill">${run.mode === "tools" ? "Tools Mode" : "Grounded"}</span>
+          ${run.webSearch ? `<span class="pill info">Web</span>` : ""}
+        </div>
       </div>
     </div>
 
@@ -1302,13 +1398,18 @@ function renderOverview(state: ViewState, nowMs: number): string {
     return `${renderStallBanner(run, nowMs)}${renderRaceLanes(state, run, round, nowMs)}${promptDisclosure}`;
   }
 
-  const endBanner = renderStallBanner(run, nowMs) + renderRunEndBanner(run);
+  const webWarn = webSearchFailureWarning(run, round);
+  const webWarnBanner = webWarn
+    ? `<div class="card end-banner warn" role="status" data-web-search-warning><strong>Web search failed.</strong> ${esc(webWarn)}</div>`
+    : "";
+  const endBanner = renderStallBanner(run, nowMs) + renderRunEndBanner(run) + webWarnBanner;
 
   // Completed / Post-Race Overview
   const summaryStrip = `
     <div class="summary-strip">
       <div class="row-left">
         <span class="pill">${run.mode === "tools" ? "Tools" : "Grounded"}</span>
+        ${run.webSearch ? `<span class="pill info">Web</span>` : ""}
         <span class="muted">Round ${round.roundIndex + 1}</span>
       </div>
       <div class="row-right">
@@ -1834,6 +1935,41 @@ function renderSettings(state: ViewState): string {
     })
     .join("");
 
+  const exaStatus = normalizeExaStatus(state.exa);
+  const exaBadge = exaStatus.configured
+    ? draft.exaEnabled
+      ? `<span class="pill ok" data-exa-badge><span class="pill-dot"></span>Active</span>`
+      : `<span class="pill" data-exa-badge>Paused</span>`
+    : `<span class="pill danger" data-exa-badge>Missing</span>`;
+  const exaNoKeyWarning =
+    draft.exaEnabled && !exaStatus.configured && !draft.exaKey.trim()
+      ? `<div class="tiny no-key-warning" role="note">Enabled but no key: web-enabled runs require an EXA_API_KEY.</div>`
+      : "";
+  const exaCardHtml = `
+    <div class="provider-card ${draft.exaEnabled ? "" : "is-disabled"}" data-exa-card data-configured="${exaStatus.configured ? "1" : "0"}">
+      <div class="row">
+        <div class="row-left">
+          ${iconHtml("search")}
+          <strong style="font-size:12px">Exa Web Search</strong>
+        </div>
+        <div class="provider-header-right">
+          ${exaBadge}
+          <label class="switch" title="Authorize opt-in web search tools for Arena runs">
+            <input type="checkbox" id="enabled-exa" data-draft="exaEnabled" ${draft.exaEnabled ? "checked" : ""} aria-label="Enable Exa web search" />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+      </div>
+      <div class="provider-card-fields">
+        <input id="key-exa" type="password" data-draft="key:exa" value="${esc(draft.exaKey)}" aria-label="Exa API key" placeholder="${
+          exaStatus.configured ? "•••••••••••• (leave blank to keep)" : "Paste EXA_API_KEY…"
+        }" autocomplete="off" />
+        ${exaNoKeyWarning}
+        <div class="tiny" style="color:var(--fg-2)">Authorizes opt-in shared web search across all API seats when a run enables <code>web_search</code>.</div>
+      </div>
+    </div>
+  `;
+
   return `
     <div class="security-banner">
       <span class="brand-icon" style="color:var(--ok)">${BRAND_SVGS.lock}</span>
@@ -1844,6 +1980,8 @@ function renderSettings(state: ViewState): string {
     </div>
 
     ${cardsHtml}
+
+    ${exaCardHtml}
 
     <div class="card" style="display:flex;flex-direction:column;gap:10px">
       <strong style="font-size:12px">Run Defaults</strong>
@@ -2141,6 +2279,7 @@ export function renderApp(state: ViewState, nowMs: number, deps: ViewDeps = defa
       activeRun: normalizeRun(state.activeRun),
       runs: normalizeRunSummaries(state.runs),
       providers: normalizeProviders(state.providers),
+      exa: normalizeExaStatus(state.exa),
     };
     return renderShell(view, nowMs, deps);
   } catch (err) {

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { CandidateArtifact, GroundingFileInfo } from "../shared/types.js";
+import { EXA_TOOL_DEFINITIONS, executeExaTool, type ExaSeatSession } from "./exa.js";
 import {
   SandboxUnavailableError,
   execSandboxed,
@@ -1116,7 +1117,7 @@ export interface CandidateToolDefinition {
   parameters: Record<string, unknown>;
 }
 
-export const CANDIDATE_TOOL_DEFINITIONS: CandidateToolDefinition[] = [
+export const LOCAL_WORKSPACE_TOOL_DEFINITIONS: CandidateToolDefinition[] = [
   {
     name: "inspect_workspace",
     description:
@@ -1180,20 +1181,39 @@ export const CANDIDATE_TOOL_DEFINITIONS: CandidateToolDefinition[] = [
       required: ["code"],
     },
   },
-  {
-    name: "write_artifact",
-    description:
-      "Write a standalone generated deliverable ONLY (e.g., code files, CSVs, scripts, patches) into your isolated output directory. Do NOT duplicate your final markdown answer into write_artifact — your final response is saved automatically.",
-    parameters: {
-      type: "object",
-      properties: {
-        filename: { type: "string", description: "Relative filename (no '..' or leading slash)." },
-        content: { type: "string", description: "UTF-8 text content to write." },
-      },
-      required: ["filename", "content"],
-    },
-  },
 ];
+
+export const ARTIFACT_TOOL_DEFINITION: CandidateToolDefinition = {
+  name: "write_artifact",
+  description:
+    "Write a standalone generated deliverable ONLY (e.g., code files, CSVs, scripts, patches) into your isolated output directory. Do NOT duplicate your final markdown answer into write_artifact — your final response is saved automatically.",
+  parameters: {
+    type: "object",
+    properties: {
+      filename: { type: "string", description: "Relative filename (no '..' or leading slash)." },
+      content: { type: "string", description: "UTF-8 text content to write." },
+    },
+    required: ["filename", "content"],
+  },
+};
+
+export const CANDIDATE_TOOL_DEFINITIONS: CandidateToolDefinition[] = [
+  ...LOCAL_WORKSPACE_TOOL_DEFINITIONS,
+  ARTIFACT_TOOL_DEFINITION,
+];
+
+export function selectCandidateToolDefinitions(opts: {
+  hasWorkspace: boolean;
+  webSearch: boolean;
+}): CandidateToolDefinition[] {
+  if (!opts.webSearch) {
+    return CANDIDATE_TOOL_DEFINITIONS;
+  }
+  if (!opts.hasWorkspace) {
+    return [...EXA_TOOL_DEFINITIONS, ARTIFACT_TOOL_DEFINITION];
+  }
+  return [...LOCAL_WORKSPACE_TOOL_DEFINITIONS, ...EXA_TOOL_DEFINITIONS, ARTIFACT_TOOL_DEFINITION];
+}
 
 export interface ExecuteCandidateToolResult {
   ok: boolean;
@@ -1201,14 +1221,19 @@ export interface ExecuteCandidateToolResult {
   compacted?: boolean;
   rawOutputChars?: number;
   omittedChars?: number;
+  costUsd?: number;
 }
 
-interface ExecuteCandidateToolOptions {
+export interface ExecuteCandidateToolOptions {
   toolName: string;
   args: Record<string, unknown>;
   workspacePath: string | null;
   outputDir: string;
   pythonTimeoutMs: number;
+  webSearch?: boolean;
+  exaApiKey?: string | null;
+  exaSession?: ExaSeatSession;
+  signal?: AbortSignal;
 }
 
 export async function executeCandidateTool(
@@ -1225,6 +1250,19 @@ async function executeCandidateToolUnredacted(
   const { toolName, args, workspacePath, outputDir, pythonTimeoutMs } = opts;
 
   try {
+    if (toolName === "web_search" || toolName === "web_get_contents") {
+      if (!opts.webSearch || !opts.exaApiKey || !opts.exaSession) {
+        return { ok: false, output: "Web search is not enabled for this run." };
+      }
+      return await executeExaTool({
+        toolName,
+        args,
+        apiKey: opts.exaApiKey,
+        session: opts.exaSession,
+        signal: opts.signal,
+      });
+    }
+
     if (toolName === "inspect_workspace") {
       if (!workspacePath) return { ok: false, output: "No workspace directory was provided for this run." };
       const output = inspectWorkspace(workspacePath, {
@@ -1332,6 +1370,9 @@ async function executeCandidateToolUnredacted(
     }
 
     if (toolName === "run_python") {
+      if (opts.webSearch && !workspacePath) {
+        return { ok: false, output: "run_python is not available in web-only runs." };
+      }
       const code = String(args.code ?? "");
       if (!code.trim()) return { ok: false, output: "code must be non-empty" };
       fs.mkdirSync(outputDir, { recursive: true });

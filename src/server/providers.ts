@@ -4,13 +4,20 @@ import {
   effectiveInputTokens,
   estimateCostUsd,
   getApiKey,
+  getExaKey,
   lookupModelPrice,
   zeroUsage,
 } from "./config.js";
 import {
-  CANDIDATE_TOOL_DEFINITIONS,
+  createExaSeatSession,
+  getSessionRetrievedUrls,
+  getSessionWebSearchSummary,
+  type ExaSeatSession,
+} from "./exa.js";
+import {
   compactMiddle,
   executeCandidateTool,
+  selectCandidateToolDefinitions,
   type CandidateToolDefinition,
   type ExecuteCandidateToolResult,
 } from "./workspace-tools.js";
@@ -18,9 +25,11 @@ import type {
   ApiProviderId,
   FinishReason,
   ReasoningEffort,
+  RetrievedUrl,
   TokenUsage,
   ToolTraceEntry,
   TurnMetric,
+  WebSearchSummary,
 } from "../shared/types.js";
 
 export type { FinishReason } from "../shared/types.js";
@@ -40,6 +49,10 @@ export interface CompletionRequest {
   outputDir?: string;
   maxToolTurns?: number;
   pythonTimeoutMs?: number;
+  webSearch?: boolean;
+  exaMaxRequests?: number;
+  /** Seed URLs extracted from task + referenceText for hybrid-mode web_get_contents allowlist. */
+  exaSeedUrls?: string[];
   signal?: AbortSignal;
   /**
    * Called with the number of answer characters received so far while a long
@@ -60,6 +73,8 @@ export interface CompletionRequest {
     toolTrace: ToolTraceEntry[];
     turnMetrics: TurnMetric[];
     durationMs: number;
+    retrievedUrls?: RetrievedUrl[];
+    webSearchSummary?: WebSearchSummary;
   }) => void;
 }
 
@@ -84,6 +99,8 @@ export interface CompletionResult {
    */
   partial?: boolean;
   durationMs: number;
+  retrievedUrls?: RetrievedUrl[];
+  webSearchSummary?: WebSearchSummary;
 }
 
 /** What a provider loop has accumulated so far; read when the loop throws. */
@@ -92,6 +109,8 @@ export interface RunTracker {
   usage: TokenUsage;
   toolTrace: ToolTraceEntry[];
   turnMetrics: TurnMetric[];
+  retrievedUrls?: RetrievedUrl[];
+  webSearchSummary?: WebSearchSummary;
 }
 
 function newRunTracker(model: string): RunTracker {
@@ -110,12 +129,21 @@ export class ProviderRunError extends Error {
   partialModelUsed: string;
   partialToolTrace: ToolTraceEntry[];
   partialTurnMetrics: TurnMetric[];
+  partialRetrievedUrls?: RetrievedUrl[];
+  partialWebSearchSummary?: WebSearchSummary;
   status?: number;
   bodyText?: string;
 
   constructor(
     cause: unknown,
-    partial: { usage: TokenUsage; modelUsed: string; toolTrace: ToolTraceEntry[]; turnMetrics: TurnMetric[] },
+    partial: {
+      usage: TokenUsage;
+      modelUsed: string;
+      toolTrace: ToolTraceEntry[];
+      turnMetrics: TurnMetric[];
+      retrievedUrls?: RetrievedUrl[];
+      webSearchSummary?: WebSearchSummary;
+    },
     message?: string
   ) {
     const causeRec = (cause && typeof cause === "object" ? cause : {}) as {
@@ -133,6 +161,8 @@ export class ProviderRunError extends Error {
     this.partialModelUsed = partial.modelUsed;
     this.partialToolTrace = [...partial.toolTrace];
     this.partialTurnMetrics = [...partial.turnMetrics];
+    if (partial.retrievedUrls) this.partialRetrievedUrls = [...partial.retrievedUrls];
+    if (partial.webSearchSummary) this.partialWebSearchSummary = { ...partial.webSearchSummary };
     if (typeof causeRec.status === "number") this.status = causeRec.status;
     if (typeof causeRec.bodyText === "string") this.bodyText = causeRec.bodyText;
   }
@@ -1361,7 +1391,14 @@ export function makeToolTraceEntry(
   turn: number,
   tool: string,
   args: Record<string, unknown>,
-  exec: { ok: boolean; output: string; compacted?: boolean; rawOutputChars?: number; omittedChars?: number },
+  exec: {
+    ok: boolean;
+    output: string;
+    compacted?: boolean;
+    rawOutputChars?: number;
+    omittedChars?: number;
+    costUsd?: number;
+  },
   durationMs: number
 ): ToolTraceEntry {
   const entry: ToolTraceEntry = {
@@ -1375,6 +1412,9 @@ export function makeToolTraceEntry(
     entry.compacted = true;
     if (typeof exec.rawOutputChars === "number") entry.rawOutputChars = exec.rawOutputChars;
     if (typeof exec.omittedChars === "number") entry.omittedChars = exec.omittedChars;
+  }
+  if (typeof exec.costUsd === "number" && Number.isFinite(exec.costUsd) && exec.costUsd > 0) {
+    entry.costUsd = exec.costUsd;
   }
   if (!exec.ok && exec.output) {
     const stderrIdx = exec.output.indexOf("STDERR:");
@@ -1505,7 +1545,7 @@ export interface ProviderToolCallOutcome {
 export async function runProviderToolCall(
   req: CompletionRequest,
   call: { name: string; args: Record<string, unknown>; argsError?: string },
-  opts: { truncated: boolean }
+  opts: { truncated: boolean; exaApiKey?: string | null; exaSession?: ExaSeatSession }
 ): Promise<ProviderToolCallOutcome> {
   if (opts.truncated) {
     return { exec: { ok: false, output: TRUNCATED_TOOL_CALL_MESSAGE }, executed: false };
@@ -1525,8 +1565,46 @@ export async function runProviderToolCall(
     workspacePath: req.workspacePath ?? null,
     outputDir: requireToolOutputDir(req),
     pythonTimeoutMs: req.pythonTimeoutMs ?? 20_000,
+    webSearch: req.webSearch,
+    exaApiKey: opts.exaApiKey,
+    exaSession: opts.exaSession,
+    signal: req.signal,
   });
   return { exec, executed: true };
+}
+
+function prepareSeatToolContext(req: CompletionRequest): {
+  activeTools: CandidateToolDefinition[];
+  exaApiKey: string | null;
+  exaSession?: ExaSeatSession;
+} {
+  const activeTools = req.toolsEnabled
+    ? selectCandidateToolDefinitions({
+        hasWorkspace: Boolean(req.workspacePath),
+        webSearch: Boolean(req.webSearch),
+      })
+    : [];
+  const exaApiKey = req.webSearch ? getExaKey(req.dataDir).key : null;
+  const exaSession = req.webSearch
+    ? createExaSeatSession({
+        maxRequests: req.exaMaxRequests,
+        restrictContentsToAllowlist: Boolean(req.workspacePath),
+        seedUrls: req.exaSeedUrls,
+      })
+    : undefined;
+  return { activeTools, exaApiKey, exaSession };
+}
+
+function syncExaTracker(tracker: RunTracker, exaSession?: ExaSeatSession): {
+  retrievedUrls?: RetrievedUrl[];
+  webSearchSummary?: WebSearchSummary;
+} {
+  if (!exaSession) return {};
+  const retrievedUrls = getSessionRetrievedUrls(exaSession);
+  const webSearchSummary = getSessionWebSearchSummary(exaSession);
+  tracker.retrievedUrls = retrievedUrls;
+  tracker.webSearchSummary = webSearchSummary;
+  return { retrievedUrls, webSearchSummary };
 }
 
 export const DEFAULT_MAX_TOOL_TURNS = 4;
@@ -1859,8 +1937,9 @@ async function runAnthropic(
     { role: "user", content: req.userPrompt },
   ];
 
-  const cachedTools = req.toolsEnabled ? toAnthropicTools(CANDIDATE_TOOL_DEFINITIONS, true) : undefined;
-  const uncachedTools = req.toolsEnabled ? toAnthropicTools(CANDIDATE_TOOL_DEFINITIONS, false) : undefined;
+  const { activeTools, exaApiKey, exaSession } = prepareSeatToolContext(req);
+  const cachedTools = activeTools.length > 0 ? toAnthropicTools(activeTools, true) : undefined;
+  const uncachedTools = activeTools.length > 0 ? toAnthropicTools(activeTools, false) : undefined;
   let finalText = "";
   let finalStopReason: string | undefined;
   let finalFinishReason: FinishReason = "stop";
@@ -1975,8 +2054,13 @@ async function runAnthropic(
       const { exec, executed } = await runProviderToolCall(
         req,
         { name: tu.name ?? "", args },
-        { truncated: finishReason === "length" }
+        { truncated: finishReason === "length", exaApiKey, exaSession }
       );
+      if (typeof exec.costUsd === "number" && exec.costUsd > 0) {
+        totalUsage = addUsage(totalUsage, { inputTokens: 0, outputTokens: 0, estimatedCostUsd: exec.costUsd });
+        tracker.usage = totalUsage;
+      }
+      syncExaTracker(tracker, exaSession);
       if (executed && tu.name === "run_python" && exec.ok) {
         hasSuccessfulPython = true;
       }
@@ -1996,6 +2080,9 @@ async function runAnthropic(
       toolTrace.push(
         makeToolTraceEntry(turn, tu.name ?? "unknown", args, exec, Date.now() - tStart)
       );
+      if (req.signal?.aborted) {
+        throw req.signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
       toolResults.push({
         type: "tool_result",
         tool_use_id: tu.id,
@@ -2036,6 +2123,7 @@ async function runAnthropic(
       toolTrace: [...toolTrace],
       turnMetrics: [...turnMetrics],
       durationMs: Date.now() - started,
+      ...syncExaTracker(tracker, exaSession),
     });
   }
 
@@ -2048,6 +2136,7 @@ async function runAnthropic(
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
     finishReason: finalFinishReason,
     ...(finalPartial ? { partial: true } : {}),
+    ...syncExaTracker(tracker, exaSession),
     durationMs: Date.now() - started,
   };
 }
@@ -2068,7 +2157,8 @@ async function runOpenAiResponses(
   const toolTrace = tracker.toolTrace;
   const turnMetrics = tracker.turnMetrics;
 
-  const tools = req.toolsEnabled ? toOpenAiResponsesTools(CANDIDATE_TOOL_DEFINITIONS) : undefined;
+  const { activeTools, exaApiKey, exaSession } = prepareSeatToolContext(req);
+  const tools = activeTools.length > 0 ? toOpenAiResponsesTools(activeTools) : undefined;
   let previousResponseId: string | undefined;
   let nextInput: unknown = req.userPrompt;
   let finalText = "";
@@ -2215,8 +2305,13 @@ async function runOpenAiResponses(
       const { exec, executed } = await runProviderToolCall(
         req,
         { name: fc.name ?? "", args: parsedArgs, argsError },
-        { truncated: finishReason === "length" }
+        { truncated: finishReason === "length", exaApiKey, exaSession }
       );
+      if (typeof exec.costUsd === "number" && exec.costUsd > 0) {
+        totalUsage = addUsage(totalUsage, { inputTokens: 0, outputTokens: 0, estimatedCostUsd: exec.costUsd });
+        tracker.usage = totalUsage;
+      }
+      syncExaTracker(tracker, exaSession);
       if (executed && fc.name === "run_python" && exec.ok) {
         hasSuccessfulPython = true;
       }
@@ -2236,6 +2331,9 @@ async function runOpenAiResponses(
       toolTrace.push(
         makeToolTraceEntry(turn, fc.name ?? "unknown", parsedArgs, exec, Date.now() - tStart)
       );
+      if (req.signal?.aborted) {
+        throw req.signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
       callOutputs.push({
         type: "function_call_output",
         call_id: fc.call_id,
@@ -2262,6 +2360,7 @@ async function runOpenAiResponses(
       toolTrace: [...toolTrace],
       turnMetrics: [...turnMetrics],
       durationMs: Date.now() - started,
+      ...syncExaTracker(tracker, exaSession),
     });
   }
 
@@ -2274,6 +2373,7 @@ async function runOpenAiResponses(
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
     finishReason: finalFinishReason,
     ...(finalPartial ? { partial: true } : {}),
+    ...syncExaTracker(tracker, exaSession),
     durationMs: Date.now() - started,
   };
 }
@@ -2307,7 +2407,8 @@ async function runOpenAiCompatible(
     { role: "user", content: req.userPrompt },
   ];
 
-  const tools = req.toolsEnabled ? toOpenAiTools(CANDIDATE_TOOL_DEFINITIONS) : undefined;
+  const { activeTools, exaApiKey, exaSession } = prepareSeatToolContext(req);
+  const tools = activeTools.length > 0 ? toOpenAiTools(activeTools) : undefined;
   let finalText = "";
   let finalStopReason: string | undefined;
   let finalFinishReason: FinishReason = "stop";
@@ -2426,8 +2527,13 @@ async function runOpenAiCompatible(
       const { exec, executed } = await runProviderToolCall(
         req,
         { name: tc.function.name, args: parsedArgs, argsError },
-        { truncated: turnFinishReason === "length" }
+        { truncated: turnFinishReason === "length", exaApiKey, exaSession }
       );
+      if (typeof exec.costUsd === "number" && exec.costUsd > 0) {
+        totalUsage = addUsage(totalUsage, { inputTokens: 0, outputTokens: 0, estimatedCostUsd: exec.costUsd });
+        tracker.usage = totalUsage;
+      }
+      syncExaTracker(tracker, exaSession);
       if (executed && tc.function.name === "run_python" && exec.ok) {
         hasSuccessfulPython = true;
       }
@@ -2447,6 +2553,9 @@ async function runOpenAiCompatible(
       toolTrace.push(
         makeToolTraceEntry(turn, tc.function.name, parsedArgs, exec, Date.now() - tStart)
       );
+      if (req.signal?.aborted) {
+        throw req.signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
       messages.push({
         role: "tool",
         tool_call_id: tc.id,
@@ -2472,6 +2581,7 @@ async function runOpenAiCompatible(
       toolTrace: [...toolTrace],
       turnMetrics: [...turnMetrics],
       durationMs: Date.now() - started,
+      ...syncExaTracker(tracker, exaSession),
     });
   }
 
@@ -2484,6 +2594,7 @@ async function runOpenAiCompatible(
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
     finishReason: finalFinishReason,
     ...(finalPartial ? { partial: true } : {}),
+    ...syncExaTracker(tracker, exaSession),
     durationMs: Date.now() - started,
   };
 }
@@ -2566,7 +2677,8 @@ async function runGemini(
     { role: "user", parts: [{ text: req.userPrompt }] },
   ];
 
-  const tools = req.toolsEnabled ? toGeminiTools(CANDIDATE_TOOL_DEFINITIONS) : undefined;
+  const { activeTools, exaApiKey, exaSession } = prepareSeatToolContext(req);
+  const tools = activeTools.length > 0 ? toGeminiTools(activeTools) : undefined;
   const baseEffort = req.effort ?? "high";
   let useThinkingConfig = baseEffort !== "none";
   let finalText = "";
@@ -2739,8 +2851,13 @@ async function runGemini(
       const { exec, executed } = await runProviderToolCall(
         req,
         { name: fc.name, args },
-        { truncated: turnFinishReason === "length" }
+        { truncated: turnFinishReason === "length", exaApiKey, exaSession }
       );
+      if (typeof exec.costUsd === "number" && exec.costUsd > 0) {
+        totalUsage = addUsage(totalUsage, { inputTokens: 0, outputTokens: 0, estimatedCostUsd: exec.costUsd });
+        tracker.usage = totalUsage;
+      }
+      syncExaTracker(tracker, exaSession);
       if (executed && fc.name === "run_python" && exec.ok) {
         hasSuccessfulPython = true;
       }
@@ -2760,6 +2877,9 @@ async function runGemini(
       toolTrace.push(
         makeToolTraceEntry(turn, fc.name, args, exec, Date.now() - tStart)
       );
+      if (req.signal?.aborted) {
+        throw req.signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
       responseParts.push({
         functionResponse: {
           name: fc.name,
@@ -2788,6 +2908,7 @@ async function runGemini(
       toolTrace: [...toolTrace],
       turnMetrics: [...turnMetrics],
       durationMs: Date.now() - started,
+      ...syncExaTracker(tracker, exaSession),
     });
   }
 
@@ -2800,6 +2921,7 @@ async function runGemini(
     ...(finalStopReason ? { stopReason: finalStopReason } : {}),
     finishReason: finalFinishReason,
     ...(finalPartial ? { partial: true } : {}),
+    ...syncExaTracker(tracker, exaSession),
     durationMs: Date.now() - started,
   };
 }

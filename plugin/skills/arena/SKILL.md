@@ -19,7 +19,7 @@ Use `update_steps` at the start with the 6 phases:
 
 ## Preflight
 
-If you are unsure whether API keys are set, call `arena_status` on the `arena_panel` MCP server first. If Anthropic, OpenAI, or xAI keys are missing, tell the user they can paste them securely into the **Keys & Models** tab of the Model Arena side pane (the LLM never sees saved keys) and offer to proceed with whichever providers are ready. Only providers with a key get a seat; `arena_create_run` names any it left out. `arena_status` also says whether the Python analysis tool is available on this machine (it needs an OS sandbox).
+If you are unsure whether API keys are set, call `arena_status` on the `arena_panel` MCP server first. If Anthropic, OpenAI, or xAI keys are missing, tell the user they can paste them securely into the **Keys & Models** tab of the Model Arena side pane (the LLM never sees saved keys) and offer to proceed with whichever providers are ready. Only providers with a key get a seat; `arena_create_run` names any it left out. `arena_status` also says whether the Python analysis tool is available on this machine (it needs an OS sandbox) and whether **Exa web search** is enabled.
 
 ## Reading tool results
 
@@ -46,12 +46,13 @@ Every candidate gets the **exact same organic prompt**, so the prompt is the con
 
 1. **Choose the mode:**
    - **`grounded`** (default for specs, strategy, architecture, memos, writing, or a small set of known files): pass `context_files` (relative to `workspace_path` or absolute) and/or `reference_text`. The server automatically extracts text from markdown, code, CSV, JSON, PDF, DOCX, and XLSX files.
-   - **`tools`** (for large local folders, multi-file datasets, quantitative CSV/Excel/JSON analysis, or repo exploration): pass `workspace_path`. Candidates get read-only folder/file/search tools plus a sandboxed Python runner (`WORKSPACE_DIR` read-only, `OUTPUT_DIR` isolated writable). Your source files are never touched.
+   - **`tools`** (for large local folders, multi-file datasets, quantitative CSV/Excel/JSON analysis, repo exploration, or live web research): pass `workspace_path` for local exploration (candidates get read-only folder/file/search tools plus a sandboxed Python runner; your source files are never touched).
+   - **Opt-in shared web search (`web_search: true`):** When `arena_status` shows Exa web search is enabled and the task requires live, exploratory, or open-world web research, pass `web_search: true` (omitting `mode` defaults to `tools`; `mode: "grounded"` is rejected when `web_search: true`). Every API seat then shares identical blinded `web_search` and `web_get_contents` tools (web-only runs omit `run_python`). **Closed-world default:** never pass `web_search: true` on private local workspaces unless the user explicitly intends external queries, and remind macOS users to save `EXA_API_KEY` in the **Keys & Models** tab rather than an environment variable if running hybrid workspace + web runs with `run_python` (same-user process env vars are readable via `sysctl(KERN_PROCARGS2)`).
 2. **Derive the hidden rubric (3–6 concrete gradeable criteria):**
    - Tailor criteria to *this* task (e.g., correctness of calculations, invariant preservation, clarity of recommendation, handling of edge cases, evidence grounding).
    - **Strict blinding rule:** NEVER include the rubric, or words like `arena`, `eval`, `judge`, `rubric`, `candidate`, or `other models`, in `task` or anything candidates see. Write `task` in the user's natural first-person voice.
    - **Your own findings go in the rubric, and `task` carries the user's request alone.** If you read the material first and spotted specific defects, each one is a rubric criterion; a `task` that names them hands every seat the same answer, and the seats then differ only in wording.
-3. **Call `arena_create_run`** on `arena_panel` with `title`, `task`, `rubric`, `mode`, `workspace_path`, `context_files`, `reference_text`, `include_native_gemini: true`, and `run_reactions: true`.
+3. **Call `arena_create_run`** on `arena_panel` with `title`, `task`, `rubric`, `mode`, `web_search` (only when live web research is wanted and Exa is enabled), `workspace_path`, `context_files`, `reference_text`, `include_native_gemini: true`, and `run_reactions: true`.
    - Note the returned `run_id` and the reserved native Gemini seat's isolated `outputDir`.
 
 ## Phase B: Fan out (TRUE 4-Lab Parallelism)
@@ -66,7 +67,7 @@ Check the `arena_create_run` output:
 - **Path 2 — Native Gemini fallback (no `GEMINI_API_KEY` set):**
   In a **single turn**, launch BOTH in parallel:
   1. Call `arena_run_candidates(run_id=..., wait_seconds=35)` on `arena_panel` — runs Anthropic, OpenAI, and xAI in parallel in the background.
-  2. Call `invoke_subagent` (`TypeName: "self"` if `mode == "tools"`, or `"research"` for `grounded`; `Model: "pro"` or `"inherit"`, `Role: "Independent Analyst"`) with the exact same organic `task`, read-only workspace rule, isolated `outputDir`, and `## Alternatives Considered` requirement (zero mention of arena/rubric!).
+  2. Call `invoke_subagent` (`TypeName: "self"` if `mode == "tools"`, or `"research"` for `grounded`; `Model: "pro"` or `"inherit"`, `Role: "Independent Analyst"`) with the exact same organic `task`, isolated `outputDir`, and `## Alternatives Considered` requirement (zero mention of arena/rubric!). Include the read-only workspace rule when `workspace_path` is set; omit local workspace instructions on web-only runs (`workspace_path` omitted) and note that native Gemini uses Antigravity's own tools rather than the server's shared web search tools.
   3. When the native Gemini subagent returns, call `arena_submit_candidate(run_id=..., response=...)`, then `arena_run_pipeline(run_id=..., wait_seconds=40)`: it waits for any API seats still running and then runs peer reactions and the judge. Skip to Phase D when it answers `Action: proceed`.
 
 If any single provider drops out or fails, proceed with the remaining seats and note the dropout clearly. To retry a failed seat, call `arena_run_candidates` again: only unfinished seats run. A seat marked `CUT OFF` hit its output limit; treat its answer as incomplete.
@@ -100,7 +101,7 @@ Call `arena_get_run(run_id=...)` (defaults to **summary-first** to keep coordina
 
 ## Phase F: Verify & Report
 
-Verify the final synthesized artifact against reality (run tests for code, verify numbers/citations against source datasets for knowledge work).
+Verify the final synthesized artifact against reality (run tests for code, verify numbers/citations against source datasets for knowledge work, and spot-check cited URLs and publication dates on `web_search: true` runs — watching for any total web-search failure warning in `arena_get_run`).
 
 Report concisely:
 - Selected base (and why) + Cross-judge verdict (agreement or divergence)
