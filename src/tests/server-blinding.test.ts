@@ -6,7 +6,7 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { saveApiKeys, saveConfig } from "../server/config.js";
-import { createArenaServer, findMetaTerms, scrubVendorNames } from "../server/index.js";
+import { createArenaServer, detectTotalWebSearchFailure, findMetaTerms, scrubVendorNames } from "../server/index.js";
 import { RunStore } from "../server/storage.js";
 import type { ArenaRun } from "../shared/types.js";
 
@@ -473,6 +473,40 @@ test("web_search gating, warnings, EXA_API_KEY isolation, hidden Exa cost while 
     for (const line of ran.split("\n").filter((l) => l.startsWith("- **Candidate"))) {
       assert.doesNotMatch(line, /\$\d/, "per-seat cost (including Exa) stays hidden while blinded");
     }
+
+    // 7. No premature "failed on all seats" warning while other seats are running or round was cancelled
+    const makeFakeWebRun = (candidates: Array<{ provider: string; status: string; webSearchSummary?: { attempted: number; succeeded: number; authOrQuotaError?: string } }>, cancelledAt?: string) =>
+      ({
+        webSearch: true,
+        rounds: [{ cancelledAt, candidates }],
+      }) as unknown as ArenaRun;
+
+    // One settled seat failed, another still running -> no premature "failed on all seats" warning
+    const midRaceRun = makeFakeWebRun([
+      { provider: "anthropic", status: "completed", webSearchSummary: { attempted: 2, succeeded: 0 } },
+      { provider: "openai", status: "running" },
+    ]);
+    assert.equal(detectTotalWebSearchFailure(midRaceRun, midRaceRun.rounds[0]), null);
+
+    // One settled seat hit HTTP 401 while another is still running -> mentions auth error without claiming "on all seats"
+    const midRaceAuth = makeFakeWebRun([
+      { provider: "anthropic", status: "completed", webSearchSummary: { attempted: 1, succeeded: 0, authOrQuotaError: "HTTP 401" } },
+      { provider: "openai", status: "running" },
+    ]);
+    const midAuthMsg = detectTotalWebSearchFailure(midRaceAuth, midRaceAuth.rounds[0]);
+    assert.ok(midAuthMsg);
+    assert.doesNotMatch(midAuthMsg, /on all seats/i);
+    assert.match(midAuthMsg, /HTTP 401/);
+
+    // Cancelled round -> never emits web search failure warning
+    const cancelledRun = makeFakeWebRun(
+      [
+        { provider: "anthropic", status: "failed", webSearchSummary: { attempted: 1, succeeded: 0 } },
+        { provider: "openai", status: "failed", webSearchSummary: { attempted: 1, succeeded: 0 } },
+      ],
+      "2026-12-05T00:00:00.000Z"
+    );
+    assert.equal(detectTotalWebSearchFailure(cancelledRun, cancelledRun.rounds[0]), null);
   } finally {
     if (origExaEnv === undefined) delete process.env.EXA_API_KEY;
     else process.env.EXA_API_KEY = origExaEnv;

@@ -337,10 +337,10 @@ function parseIsoDateYmd(raw: unknown): { ok: true; ymd: string } | { ok: false;
 function normalizePublishedDate(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const ymdMatch = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
-  if (ymdMatch) return ymdMatch[1];
-  return trimmed.slice(0, 32);
+  const ymdMatch = /^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/.exec(trimmed);
+  if (!ymdMatch) return undefined;
+  const parsed = parseIsoDateYmd(ymdMatch[1]);
+  return parsed.ok ? parsed.ymd : undefined;
 }
 
 function parseDomains(raw: unknown): string[] {

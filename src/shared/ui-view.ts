@@ -550,6 +550,7 @@ function normRound(v: unknown, idx: number): ArenaRound {
       : {}),
     reactionErrors: Object.keys(reactionErrors).length ? reactionErrors : undefined,
     ...(typeof r.judgeError === "string" && r.judgeError ? { judgeError: r.judgeError } : {}),
+    ...(typeof r.cancelledAt === "string" && r.cancelledAt ? { cancelledAt: r.cancelledAt } : {}),
   };
 }
 
@@ -869,16 +870,18 @@ export const plainTextDeps: ViewDeps = {
 export const defaultViewDeps: ViewDeps = plainTextDeps;
 
 function webSearchFailureWarning(run: ArenaRun | null, round: ArenaRound | null): string | null {
-  if (!run?.webSearch || !round) return null;
-  const settled = round.candidates.filter(
-    (c) => c.provider !== "gemini-native" && (c.status === "completed" || c.status === "failed")
-  );
+  if (!run?.webSearch || !round || round.cancelledAt) return null;
+  const apiSeats = round.candidates.filter((c) => c.provider !== "gemini-native");
+  if (!apiSeats.length) return null;
+  const settled = apiSeats.filter((c) => c.status === "completed" || c.status === "failed");
   if (!settled.length) return null;
+  const allSettled = settled.length === apiSeats.length;
   const authErr = settled.map((c) => c.webSearchSummary?.authOrQuotaError).find(Boolean);
-  const allAttemptedZeroSucceeded = settled.every(
-    (c) => (c.webSearchSummary?.attempted ?? 0) > 0 && (c.webSearchSummary?.succeeded ?? 0) === 0
-  );
-  const zeroSucceededOverall = settled.every((c) => (c.webSearchSummary?.succeeded ?? 0) === 0);
+  const allAttemptedZeroSucceeded =
+    allSettled &&
+    settled.every((c) => (c.webSearchSummary?.attempted ?? 0) > 0 && (c.webSearchSummary?.succeeded ?? 0) === 0);
+  const zeroSucceededOverall =
+    allSettled && settled.every((c) => (c.webSearchSummary?.succeeded ?? 0) === 0);
   if (authErr && zeroSucceededOverall) {
     return `Web search failed on all seats (${authErr} — check EXA_API_KEY / credits in Keys). Answers below were written without live web sources.`;
   }
