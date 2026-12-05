@@ -5,6 +5,7 @@ import type {
   ApiProviderId,
   ArenaConfig,
   ArenaMode,
+  ExaStatus,
   ProviderConfig,
   ProviderStatus,
   ReasoningEffort,
@@ -13,12 +14,23 @@ import type {
 
 export const API_PROVIDERS: ApiProviderId[] = ["anthropic", "openai", "xai", "gemini"];
 
+export const EXA_API_KEY_ENV = "EXA_API_KEY";
+
+export type KeySlotId = ApiProviderId | "exa";
+
 export const ENV_VAR_BY_PROVIDER: Record<ApiProviderId, string> = {
   anthropic: "ANTHROPIC_API_KEY",
   openai: "OPENAI_API_KEY",
   xai: "XAI_API_KEY",
   gemini: "GEMINI_API_KEY",
 };
+
+const ENV_VAR_BY_KEY_SLOT: Record<KeySlotId, string> = {
+  ...ENV_VAR_BY_PROVIDER,
+  exa: EXA_API_KEY_ENV,
+};
+
+const KEY_SLOTS: KeySlotId[] = [...API_PROVIDERS, "exa"];
 
 export const DEFAULT_CONFIG: ArenaConfig = {
   providers: {
@@ -37,6 +49,7 @@ export const DEFAULT_CONFIG: ArenaConfig = {
   blindAssistant: true,
   allowUnsandboxedPython: false,
   stragglerGraceSeconds: 0,
+  exaEnabled: false,
 };
 
 /** Date the price table below was collected from the vendors' public pricing pages. */
@@ -259,28 +272,46 @@ export function getApiKey(
   return { key: null, source: "missing" };
 }
 
+export function getExaKey(dataDir: string): { key: string | null; source: "env" | "dotenv" | "missing" } {
+  const fromEnv = process.env[EXA_API_KEY_ENV]?.trim();
+  if (fromEnv) return { key: fromEnv, source: "env" };
+  const dot = loadDotEnvMap(dataDir)[EXA_API_KEY_ENV]?.trim();
+  if (dot) return { key: dot, source: "dotenv" };
+  return { key: null, source: "missing" };
+}
+
+export function getExaStatus(dataDir: string): ExaStatus {
+  const keyInfo = getExaKey(dataDir);
+  const cfg = loadConfig(dataDir);
+  return {
+    configured: keyInfo.key !== null,
+    source: keyInfo.source,
+    enabled: cfg.exaEnabled === true,
+  };
+}
+
 /**
  * Persists user-provided API keys into `${PLUGIN_DATA}/.env` with chmod 0600.
  * Never returns key values.
  */
 export function saveApiKeys(
   dataDir: string,
-  updates: Partial<Record<ApiProviderId, string>>
-): { saved: ApiProviderId[]; cleared: ApiProviderId[] } {
+  updates: Partial<Record<KeySlotId, string>>
+): { saved: KeySlotId[]; cleared: KeySlotId[] } {
   const existing = loadDotEnvMap(dataDir);
-  const saved: ApiProviderId[] = [];
-  const cleared: ApiProviderId[] = [];
+  const saved: KeySlotId[] = [];
+  const cleared: KeySlotId[] = [];
 
-  for (const provider of API_PROVIDERS) {
-    if (!(provider in updates)) continue;
-    const varName = ENV_VAR_BY_PROVIDER[provider];
-    const value = (updates[provider] ?? "").trim();
+  for (const slot of KEY_SLOTS) {
+    if (!(slot in updates)) continue;
+    const varName = ENV_VAR_BY_KEY_SLOT[slot];
+    const value = (updates[slot] ?? "").trim();
     if (value === "__CLEAR__") {
       delete existing[varName];
-      cleared.push(provider);
+      cleared.push(slot);
     } else if (value.length > 0) {
       existing[varName] = value;
-      saved.push(provider);
+      saved.push(slot);
     }
   }
 
@@ -392,6 +423,7 @@ export function sanitizeConfig(raw: unknown, base: ArenaConfig): ArenaConfig {
           raw.stragglerGraceSeconds > 0
         ? Math.min(600, Math.floor(raw.stragglerGraceSeconds))
         : 0,
+    exaEnabled: raw.exaEnabled === undefined ? base.exaEnabled === true : raw.exaEnabled === true,
   };
 }
 

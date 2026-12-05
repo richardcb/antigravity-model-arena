@@ -311,3 +311,174 @@ test("scrubVendorNames and findMetaTerms", () => {
   assert.deepEqual(findMetaTerms("Throw this in the Arena, then the arena again."), ["arena"]);
   assert.deepEqual(findMetaTerms("The judge scores each candidate with the rubric.").sort(), ["candidate", "judge", "rubric"]);
 });
+
+test("web_search gating, warnings, EXA_API_KEY isolation, hidden Exa cost while blinded, and total Exa failure warning", async () => {
+  const dataDir = mkTmp("blind-exa-");
+  const wsDir = mkTmp("blind-exa-ws-");
+  const origFetch = globalThis.fetch;
+  const origExaEnv = process.env.EXA_API_KEY;
+  delete process.env.EXA_API_KEY;
+  const { client, close } = await connect(dataDir);
+  const EXA_SECRET = "exa-top-secret-key-abcdef123456";
+  try {
+    saveApiKeys(dataDir, { anthropic: "sk-ant-mock-123456", openai: "sk-oai-mock-123456" });
+
+    // Status reports Exa not configured
+    const statusBefore = textOf(await client.callTool({ name: "arena_status", arguments: {} }));
+    assert.match(statusBefore, /Exa web search: not configured/);
+
+    // 1. Rejected before creating any run directory when slider OFF
+    const offRes = await client.callTool({
+      name: "arena_create_run",
+      arguments: {
+        title: "Web Off",
+        task: "Research current cloud pricing.",
+        rubric: [{ name: "A", description: "a" }, { name: "B", description: "b" }],
+        web_search: true,
+        include_native_gemini: false,
+      },
+    });
+    assert.equal((offRes as { isError?: boolean }).isError, true);
+    assert.match(textOf(offRes), /turned off in Settings/i);
+    assert.equal(new RunStore(dataDir).listRuns().length, 0, "no orphaned run dir created when slider is OFF");
+
+    // 2. Rejected before creating run dir when slider ON but key missing
+    saveConfig(dataDir, { exaEnabled: true });
+    const noKeyRes = await client.callTool({
+      name: "arena_create_run",
+      arguments: {
+        title: "Web No Key",
+        task: "Research current cloud pricing.",
+        rubric: [{ name: "A", description: "a" }, { name: "B", description: "b" }],
+        web_search: true,
+        include_native_gemini: false,
+      },
+    });
+    assert.equal((noKeyRes as { isError?: boolean }).isError, true);
+    assert.match(textOf(noKeyRes), /EXA_API_KEY/i);
+    assert.equal(new RunStore(dataDir).listRuns().length, 0, "no orphaned run dir created when key missing");
+
+    // 3. Save Exa key via app-only app_save_keys; verify key never leaks in arena_status
+    const savedExa = (await client.callTool({
+      name: "app_save_keys",
+      arguments: { exa: EXA_SECRET },
+    })) as unknown as { structuredContent: { exa: { configured: boolean; enabled: boolean; source: string } } };
+    assert.equal(savedExa.structuredContent.exa.configured, true);
+    assert.equal(savedExa.structuredContent.exa.enabled, true);
+    assert.equal(savedExa.structuredContent.exa.source, "dotenv");
+
+    const statusOn = textOf(await client.callTool({ name: "arena_status", arguments: {} }));
+    assert.match(statusOn, /Exa web search: enabled \(dotenv\)/);
+    assert.ok(!statusOn.includes(EXA_SECRET), "EXA_API_KEY must never appear in arena_status");
+
+    // 4. Rejected before creating run dir when mode='grounded' is explicitly passed with web_search=true
+    const groundedRes = await client.callTool({
+      name: "arena_create_run",
+      arguments: {
+        title: "Web Grounded",
+        task: "Research current cloud pricing.",
+        rubric: [{ name: "A", description: "a" }, { name: "B", description: "b" }],
+        mode: "grounded",
+        web_search: true,
+        include_native_gemini: false,
+      },
+    });
+    assert.equal((groundedRes as { isError?: boolean }).isError, true);
+    assert.match(textOf(groundedRes), /requires mode='tools'/i);
+    assert.equal(new RunStore(dataDir).listRuns().length, 0);
+
+    // 5. Succeeds with hybrid workspace + native Gemini fallback, defaults mode to 'tools', emits both notes
+    const createdHybrid = await client.callTool({
+      name: "arena_create_run",
+      arguments: {
+        title: "Hybrid Research",
+        task: "Compare local notes with live market pricing.",
+        rubric: [{ name: "A", description: "a" }, { name: "B", description: "b" }],
+        workspace_path: wsDir,
+        web_search: true,
+        include_native_gemini: true,
+      },
+    });
+    const hybridText = textOf(createdHybrid);
+    assert.match(hybridText, /\(tools mode,/);
+    assert.match(hybridText, /Warning: web_search is enabled alongside a local workspace/);
+    assert.match(hybridText, /native Gemini fallback seat uses Antigravity's own tools/);
+    assert.ok(!hybridText.includes(EXA_SECRET));
+
+    // 6. Web-only run: mock Exa returning 401 on all seats -> total Exa failure warning & blinded per-seat cost
+    let anthropicTurn = 0;
+    let openaiTurn = 0;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.includes("api.exa.ai")) {
+        return new Response(`Invalid key ${EXA_SECRET}`, { status: 401 });
+      }
+      if (href.includes("api.anthropic.com")) {
+        anthropicTurn++;
+        return jsonResponse(
+          anthropicTurn === 1
+            ? {
+                content: [{ type: "tool_use", id: "tu_w1", name: "web_search", input: { queries: ["q1"] } }],
+                stop_reason: "tool_use",
+                usage: { input_tokens: 100, output_tokens: 50 },
+              }
+            : {
+                content: [{ type: "text", text: "Fallback memory answer A.\n\n## Alternatives Considered\n- None" }],
+                stop_reason: "end_turn",
+                usage: { input_tokens: 100, output_tokens: 50 },
+              }
+        );
+      }
+      openaiTurn++;
+      return jsonResponse(
+        openaiTurn === 1
+          ? {
+              id: "r1",
+              status: "completed",
+              output: [
+                {
+                  type: "function_call",
+                  call_id: "fc_w1",
+                  name: "web_search",
+                  arguments: JSON.stringify({ queries: ["q1"] }),
+                },
+              ],
+              usage: { input_tokens: 100, output_tokens: 50 },
+            }
+          : {
+              id: "r2",
+              status: "completed",
+              output: [{ type: "message", content: [{ type: "output_text", text: "Fallback memory answer B.\n\n## Alternatives Considered\n- None" }] }],
+              usage: { input_tokens: 100, output_tokens: 50 },
+            }
+      );
+    }) as typeof fetch;
+
+    const webOnly = await client.callTool({
+      name: "arena_create_run",
+      arguments: {
+        title: "Web Failure Warning",
+        task: "Check current interest rates.",
+        rubric: [{ name: "A", description: "a" }, { name: "B", description: "b" }],
+        web_search: true,
+        include_native_gemini: false,
+        run_reactions: false,
+      },
+    });
+    const runId = /Created Arena run `([^`]+)`/.exec(textOf(webOnly))![1];
+    const ran = textOf(await client.callTool({ name: "arena_run_candidates", arguments: { run_id: runId, wait_seconds: 20 } }));
+    assert.match(ran, /\| Web search: on/);
+    assert.match(ran, /Warning: Web search failed on all seats \(HTTP 401/);
+    assert.ok(!ran.includes(EXA_SECRET));
+    for (const line of ran.split("\n").filter((l) => l.startsWith("- **Candidate"))) {
+      assert.doesNotMatch(line, /\$\d/, "per-seat cost (including Exa) stays hidden while blinded");
+    }
+  } finally {
+    if (origExaEnv === undefined) delete process.env.EXA_API_KEY;
+    else process.env.EXA_API_KEY = origExaEnv;
+    globalThis.fetch = origFetch;
+    await close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});

@@ -6,6 +6,7 @@ import path from "node:path";
 import { saveApiKeys } from "../server/config.js";
 import {
   PROVIDER_TOOL_OUTPUT_CAP,
+  ProviderRunError,
   capProviderToolOutput,
   fetchWithTransientRetry,
   makeFetchSignal,
@@ -15,7 +16,10 @@ import {
   runProviderCompletion,
   toAnthropicTools,
 } from "../server/providers.js";
-import { CANDIDATE_TOOL_DEFINITIONS } from "../server/workspace-tools.js";
+import { CANDIDATE_TOOL_DEFINITIONS, selectCandidateToolDefinitions } from "../server/workspace-tools.js";
+import { buildCandidatePrompts, createArenaRun, resolveEffectiveMaxToolTurns } from "../server/orchestration.js";
+import { saveConfig } from "../server/config.js";
+import { RunStore } from "../server/storage.js";
 import type { ApiProviderId } from "../shared/types.js";
 
 function mkTmp(prefix: string): string {
@@ -910,5 +914,175 @@ test("#17 runAnthropic bumps max_tokens to 32768 on high-effort grounded synthes
     else process.env.ARENA_DISABLE_STREAMING = origKill;
     globalThis.fetch = origFetch;
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("selectCandidateToolDefinitions covers all 4 (hasWorkspace, webSearch) combinations", () => {
+  const names = (defs: Array<{ name: string }>) => defs.map((d) => d.name);
+
+  assert.deepEqual(
+    names(selectCandidateToolDefinitions({ hasWorkspace: true, webSearch: false })),
+    names(CANDIDATE_TOOL_DEFINITIONS)
+  );
+  assert.deepEqual(
+    names(selectCandidateToolDefinitions({ hasWorkspace: false, webSearch: false })),
+    names(CANDIDATE_TOOL_DEFINITIONS)
+  );
+  assert.deepEqual(names(selectCandidateToolDefinitions({ hasWorkspace: false, webSearch: true })), [
+    "web_search",
+    "web_get_contents",
+    "write_artifact",
+  ]);
+  assert.deepEqual(names(selectCandidateToolDefinitions({ hasWorkspace: true, webSearch: true })), [
+    "inspect_workspace",
+    "list_files",
+    "read_file",
+    "search_files",
+    "run_python",
+    "web_search",
+    "web_get_contents",
+    "write_artifact",
+  ]);
+});
+
+test("immutable totalUsage prevents double-counting Exa spend, preserves Exa spend on ProviderRunError, and exits multi-tool loop on AbortSignal", async () => {
+  const dataDir = mkTmp("arena-exa-prov-");
+  const outDir = mkTmp("arena-exa-prov-out-");
+  const origFetch = globalThis.fetch;
+  try {
+    saveApiKeys(dataDir, { anthropic: "sk-ant-mock-123456", exa: "exa-mock-key-1234567890" });
+    saveConfig(dataDir, { exaEnabled: true });
+
+    // 1. Happy path: Exa spend counted once (never double-counted via aliasing) and recorded on toolTrace
+    let anthropicCalls = 0;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.includes("api.exa.ai")) {
+        return new Response(
+          JSON.stringify({
+            results: [{ title: "Doc", url: "https://example.com/a", publishedDate: "2026-10-10", highlights: ["fact"] }],
+            costDollars: { total: 0.0125 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      anthropicCalls++;
+      return new Response(
+        JSON.stringify(
+          anthropicCalls === 1
+            ? {
+                content: [{ type: "tool_use", id: "tu_1", name: "web_search", input: { queries: ["q1"] } }],
+                stop_reason: "tool_use",
+                usage: { input_tokens: 0, output_tokens: 0 },
+              }
+            : {
+                content: [{ type: "text", text: "Answer with https://example.com/a" }],
+                stop_reason: "end_turn",
+                usage: { input_tokens: 0, output_tokens: 0 },
+              }
+        ),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch;
+
+    const okRes = await runProviderCompletion({
+      dataDir,
+      provider: "anthropic",
+      model: "claude-opus-5-5",
+      effort: "low",
+      systemPrompt: "sys",
+      userPrompt: "research",
+      toolsEnabled: true,
+      webSearch: true,
+      workspacePath: null,
+      outputDir: outDir,
+      maxToolTurns: 5,
+    });
+    assert.ok(Math.abs(okRes.usage.estimatedCostUsd - 0.0125) < 1e-12, `expected 0.0125, got ${okRes.usage.estimatedCostUsd}`);
+    assert.equal(okRes.toolTrace[0].costUsd, 0.0125);
+    assert.equal(okRes.retrievedUrls?.length, 1);
+    assert.equal(okRes.webSearchSummary?.succeeded, 1);
+
+    // 2. Abort mid multi-tool turn: 2nd tool call never executes, and ProviderRunError preserves 1st tool's Exa spend
+    const controller = new AbortController();
+    let exaExecutions = 0;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.includes("api.exa.ai")) {
+        exaExecutions++;
+        // Abort right as the first Exa tool call finishes
+        controller.abort(new Error("user stopped"));
+        return new Response(
+          JSON.stringify({
+            results: [{ title: "Doc", url: "https://example.com/b", highlights: ["fact"] }],
+            costDollars: { total: 0.005 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          content: [
+            { type: "tool_use", id: "tu_a", name: "web_search", input: { queries: ["q1"] } },
+            { type: "tool_use", id: "tu_b", name: "web_search", input: { queries: ["q2"] } },
+          ],
+          stop_reason: "tool_use",
+          usage: { input_tokens: 0, output_tokens: 0 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await runProviderCompletion({
+        dataDir,
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        effort: "low",
+        systemPrompt: "sys",
+        userPrompt: "research",
+        toolsEnabled: true,
+        webSearch: true,
+        workspacePath: null,
+        outputDir: outDir,
+        maxToolTurns: 5,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof ProviderRunError, "expected ProviderRunError on mid-turn abort");
+    assert.equal(exaExecutions, 1, "second queued tool call must not run after abort");
+    assert.ok(
+      Math.abs((caught as ProviderRunError).partialUsage.estimatedCostUsd - 0.005) < 1e-12,
+      "partialUsage must carry Exa spend from the completed tool call"
+    );
+
+    // 3. effectiveMaxToolTurns matches between buildCandidatePrompts and runProviderCompletion
+    const store = new RunStore(dataDir);
+    const { run } = await createArenaRun({
+      dataDir,
+      store,
+      title: "Turns Sync",
+      task: "Research market trends.",
+      rubric: [{ name: "A", description: "a" }, { name: "B", description: "b" }],
+      webSearch: true,
+      providers: ["anthropic"],
+      includeNativeGemini: false,
+    });
+    const effTurns = resolveEffectiveMaxToolTurns(run, 4);
+    assert.equal(effTurns, 5);
+    const prompts = buildCandidatePrompts({
+      run,
+      round: run.rounds[0],
+      packedGrounding: "",
+      maxToolTurns: effTurns,
+    });
+    assert.match(prompts.systemPrompt, /4 tool turns before final synthesis/);
+  } finally {
+    globalThis.fetch = origFetch;
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
   }
 });

@@ -99,3 +99,12 @@ test("ui robustness (wired): a malformed verdict pushed by the host renders the 
   assert.match(pane.text(), /Cross-Vendor Judge/);
   assert.match(pane.text(), /Add rollback plan/);
 });
+
+test("ui robustness: malformed state.exa never throws during renderApp", () => {
+  const st = stateWith(makeRun(), "settings");
+  (st as unknown as { exa: unknown }).exa = "broken-exa-payload";
+  const html = renderApp(st, NOW);
+  assert.doesNotMatch(html, /Display error/);
+  assert.match(html, /data-exa-card/);
+  assert.deepEqual(inspectHtml(html).unexpectedTags, []);
+});

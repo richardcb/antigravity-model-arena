@@ -56,6 +56,28 @@ export interface ArenaConfig {
    * it. 0 (the default) waits for every seat up to its own deadline.
    */
   stragglerGraceSeconds?: number;
+  /** Master toggle in Settings: authorizes runs to opt into Exa web search tools. */
+  exaEnabled?: boolean;
+}
+
+export interface ExaStatus {
+  configured: boolean;
+  source: "env" | "dotenv" | "missing";
+  enabled: boolean;
+}
+
+export interface RetrievedUrl {
+  url: string;
+  publishedDate?: string;
+  /** True when the seat fetched the page via web_get_contents; false for search snippet only. */
+  read: boolean;
+}
+
+export interface WebSearchSummary {
+  attempted: number;
+  succeeded: number;
+  /** Set when Exa rejected requests with auth/billing errors (401/402/403). */
+  authOrQuotaError?: string;
 }
 
 export interface ProviderStatus {
@@ -89,6 +111,7 @@ export interface ToolTraceEntry {
   compacted?: boolean;
   rawOutputChars?: number;
   omittedChars?: number;
+  costUsd?: number;
 }
 
 export interface TurnMetric {
@@ -149,6 +172,10 @@ export interface CandidateResult {
   completedAt?: string;
   finishOrder?: number;
   error?: string;
+  /** Server-verified URLs returned by web tools during this seat's execution. */
+  retrievedUrls?: RetrievedUrl[];
+  /** Aggregate web-tool health for this seat (used to flag silent total Exa failure). */
+  webSearchSummary?: WebSearchSummary;
 }
 
 export interface PeerReaction {
@@ -290,6 +317,8 @@ export interface ArenaRun {
     | "interrupted";
   /** PID of the server process currently running a stage for this run, if any. */
   activePid?: number;
+  /** True when candidates in this run may use shared web search tools. */
+  webSearch?: boolean;
   rounds: ArenaRound[];
   totalEstimatedCostUsd: number;
 }

@@ -8,8 +8,11 @@ import {
   addUsage,
   estimateCostUsd,
   getConfigPath,
+  getExaKey,
+  getExaStatus,
   loadConfig,
   sanitizeConfig,
+  saveApiKeys,
   saveConfig,
   zeroUsage,
 } from "../server/config.js";
@@ -241,6 +244,47 @@ test("#14: loadConfig and saveConfig sanitize invalid config.json values and non
     assert.equal(sanitized.maxToolTurns, DEFAULT_CONFIG.maxToolTurns);
     assert.equal(sanitized.pythonTimeoutMs, DEFAULT_CONFIG.pythonTimeoutMs);
   } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Exa config: exaEnabled defaults false, persists cleanly, and EXA_API_KEY supports save/clear/env override", () => {
+  const dataDir = mkTmp("arena-exa-cfg-");
+  const origEnv = process.env.EXA_API_KEY;
+  delete process.env.EXA_API_KEY;
+  try {
+    assert.equal(DEFAULT_CONFIG.exaEnabled, false);
+    assert.deepEqual(loadConfig(dataDir), DEFAULT_CONFIG);
+    assert.deepEqual(getExaStatus(dataDir), { configured: false, source: "missing", enabled: false });
+
+    const saved = saveApiKeys(dataDir, { exa: "exa-saved-key-1234567890" });
+    assert.deepEqual(saved, { saved: ["exa"], cleared: [] });
+    assert.deepEqual(getExaKey(dataDir), { key: "exa-saved-key-1234567890", source: "dotenv" });
+    assert.deepEqual(getExaStatus(dataDir), { configured: true, source: "dotenv", enabled: false });
+
+    // Enable toggle persists and partial updates preserve it
+    saveConfig(dataDir, { exaEnabled: true });
+    assert.equal(loadConfig(dataDir).exaEnabled, true);
+    assert.deepEqual(getExaStatus(dataDir), { configured: true, source: "dotenv", enabled: true });
+
+    saveConfig(dataDir, { maxToolTurns: 6 });
+    assert.equal(loadConfig(dataDir).exaEnabled, true, "partial config update keeps exaEnabled");
+
+    // Non-boolean exaEnabled is treated as false (strictly opt-in)
+    assert.equal(sanitizeConfig({ exaEnabled: "yes" }, DEFAULT_CONFIG).exaEnabled, false);
+
+    // Env var takes precedence over dotenv
+    process.env.EXA_API_KEY = "exa-env-override-1234567890";
+    assert.deepEqual(getExaKey(dataDir), { key: "exa-env-override-1234567890", source: "env" });
+    assert.deepEqual(getExaStatus(dataDir), { configured: true, source: "env", enabled: true });
+
+    delete process.env.EXA_API_KEY;
+    const cleared = saveApiKeys(dataDir, { exa: "__CLEAR__" });
+    assert.deepEqual(cleared, { saved: [], cleared: ["exa"] });
+    assert.deepEqual(getExaKey(dataDir), { key: null, source: "missing" });
+  } finally {
+    if (origEnv === undefined) delete process.env.EXA_API_KEY;
+    else process.env.EXA_API_KEY = origEnv;
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

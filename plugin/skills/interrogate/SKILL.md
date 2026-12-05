@@ -12,6 +12,7 @@ Have **Claude, GPT, Grok, and Gemini** independently try to break a code change,
 1. **Frame intent & scope:** Restate the user's intent and identify the exact files, folder, or branch diff under review.
 2. **Create run in `tools` mode** (or `grounded` for pure text specs) via `arena_create_run` with:
    - `run_reactions: false` (adversaries search independently; no consensus-seeking)
+   - `web_search: true` ONLY when `arena_status` shows Exa web search is enabled and you want adversaries to fact-check external claims against live public sources (omit on private closed-world repos unless explicitly intended)
    - A 3-criterion rubric focused on: *Reproducible / Proven Impact*, *Severity to Stated Intent*, *Specificity (zero fluff)*. (The tool requires one; it is only scored if you later call `arena_run_judge`.)
    - `task`: state the scope, the restated intent, and instruct the reviewer:
      > Try to break this work. Prove every finding with concrete evidence: a failing command/repro script, a Python check against the actual dataset, or an exact contradiction citing file path and line/row. Drop style nitpicks and speculative risks that lack concrete evidence. "No verified findings" is a valid result.

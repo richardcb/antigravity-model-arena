@@ -11,6 +11,7 @@ import {
   applyDraftInput,
   buildRound2Message,
   buildSynthesisMessage,
+  normalizeExaStatus,
   normalizeLiveProgress,
   normalizeProviders,
   normalizeRun,
@@ -133,13 +134,14 @@ function applyPayload(sc: Record<string, unknown> | undefined) {
   if ("liveProgress" in sc) state.liveProgress = normalizeLiveProgress(sc.liveProgress);
   if (Array.isArray(sc.runs)) state.runs = normalizeRunSummaries(sc.runs);
   if (Array.isArray(sc.providers)) state.providers = normalizeProviders(sc.providers);
+  if ("exa" in sc && sc.exa) state.exa = normalizeExaStatus(sc.exa);
   if (sc.config) state.config = sc.config as ArenaConfig;
   if (typeof sc.dotEnvPath === "string") state.dotEnvPath = sc.dotEnvPath;
   if (sc.pythonSandbox && typeof sc.pythonSandbox === "object") {
     state.osSandbox = (sc.pythonSandbox as { sandboxed?: unknown }).sandboxed === true;
   }
   // Seed the Settings draft from saved config, but never clobber unsaved edits.
-  if ((sc.config || Array.isArray(sc.providers)) && (!state.settingsDraft || !state.settingsDraft.dirty)) {
+  if ((sc.config || Array.isArray(sc.providers) || "exa" in sc) && (!state.settingsDraft || !state.settingsDraft.dirty)) {
     state.settingsDraft = draftFromConfig(state.config, state.providers);
   }
 
@@ -345,10 +347,14 @@ async function saveTypedKeys(): Promise<string[]> {
   if (!Object.keys(updates).length) return [];
   const res = await app.callServerTool({ name: "app_save_keys", arguments: updates });
   if (res.isError) throw new Error(toolErrorText(res, "Failed to save API keys"));
-  const sc = res.structuredContent as { saved?: unknown; providers?: unknown } | undefined;
+  const sc = res.structuredContent as { saved?: unknown; providers?: unknown; exa?: unknown } | undefined;
   const saved = Array.isArray(sc?.saved) ? sc!.saved.map(String) : Object.keys(updates);
-  for (const p of Object.keys(updates) as ApiProviderId[]) draft.providers[p].key = "";
+  for (const p of Object.keys(updates)) {
+    if (p === "exa") draft.exaKey = "";
+    else if (p in draft.providers) draft.providers[p as ApiProviderId].key = "";
+  }
   if (Array.isArray(sc?.providers)) state.providers = sc!.providers as ProviderStatus[];
+  if (sc && "exa" in sc && sc.exa) state.exa = normalizeExaStatus(sc.exa);
   return saved;
 }
 
