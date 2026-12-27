@@ -23,7 +23,7 @@ Add a server-side Exa REST client (native Node 22 `fetch`, zero new runtime depe
 - **No `run_python` in web-only runs** (`workspacePath === null && webSearch === true`) — avoids web prompt-injection running local Python (macOS `sysctl(KERN_PROCARGS2)` env-var gap) and avoids leaking `WORKSPACE_DIR` / `OUTPUT_DIR` paths.
 - **No `TokenUsage.toolCostUsd`** — roll Exa spend into `TokenUsage.estimatedCostUsd` and record per-call spend on `ToolTraceEntry.costUsd?: number` so `zeroUsage`, `addUsage`, `RunStore.computeTotalCost`, and `normUsage` stay untouched.
 - **No vendor-native search flags** on Anthropic/OpenAI/xAI/Gemini endpoints.
-- **No new npm runtime dependencies** (`package.json` runtime deps stay `@modelcontextprotocol/sdk`, `@modelcontextprotocol/ext-apps`, and `zod`).
+- **No new npm runtime dependencies** (`package.json` runtime deps stay `@modelcontextprotocol/sdk` and `zod`; `@modelcontextprotocol/ext-apps` remains a `devDependency` bundled into `dist/ui/index.html`).
 
 ---
 

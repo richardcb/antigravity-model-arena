@@ -118,3 +118,7 @@ npm run typecheck:ui    # type-check src/ui
 ```
 
 Run `npm run build` before `npm test`, since the tests execute the compiled files. `AGENTS.md` describes the architecture and the design decisions to preserve. `fixtures/` holds offline benchmark workspaces; `fixtures/BENCHMARK_SPEC.md` contains the answer keys, so never show it to a model you are evaluating.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

@@ -87,7 +87,7 @@ Start with `src/shared/types.ts` and `src/server/index.ts`, then dive into `orch
 │       ├── server-blinding.test.ts  # What the coordinator sees through LLM-visible tools while a run is blinded; cancel; restart recovery
 │       ├── pricing.test.ts          # Exact-ID price lookup, cached-input prices, unknown-model flag
 │       ├── ui-*.test.ts             # Side pane: pure renderApp() tests and "wired" tests that run the real main.ts in jsdom against a fake host (ui-harness.ts, ui-fixtures.ts)
-│       └── ...                      # arena, judge, reactions, orchestration-server, providers-hardening, turn-effort, anthropic-cache, config-storage, workspace-tools
+│       └── ...                      # arena, judge, reactions, orchestration-server, exa, providers-audit, providers-hardening, providers-streaming, turn-effort, anthropic-cache, config-storage, workspace-tools
 ├── fixtures/                        # Offline benchmark workspaces for evaluating arena changes
 │   ├── BENCHMARK_SPEC.md            # Ground-truth traps, hidden rubrics, and organic prompts (NEVER expose to candidates!)
 │   ├── q4-expansion/                # Quantitative revenue/unit-economics knowledge-work benchmark
