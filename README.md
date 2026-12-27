@@ -10,15 +10,15 @@ It works on code and on knowledge work: a folder of PDFs, Word documents, spread
 - Node.js 22 or newer
 - Python 3, used for the sandboxed analysis runner and for reading documents
 - Optional Python packages for document extraction: `pypdf` (PDF), `python-docx` (Word), `openpyxl` (Excel)
-- API keys for Anthropic, OpenAI and xAI, and optionally Google Gemini
+- API keys for Anthropic, OpenAI and xAI, and optionally Google Gemini and Exa (for opt-in shared web search)
 
 Without a Gemini API key, the fourth seat runs as Antigravity's own native Gemini subagent. With a Gemini key configured and enabled, Gemini runs through the API like the other three.
 
 ## Install
 
 ```bash
-git clone <this repository>
-cd <repository directory>
+git clone https://github.com/richardcb/antigravity-model-arena.git
+cd antigravity-model-arena
 npm install
 npm run install-plugin
 ```
@@ -41,7 +41,9 @@ This deletes the plugin directory only. Your API keys, settings and past runs li
 2. Open the **Keys & Models** tab and paste your API keys.
 3. Click **Detect Live Models** to list the models your accounts can use, choose the ones you want, and click **Save Keys & Settings**.
 
-xAI is switched off by default; turn it on with its toggle in the same tab. Keys are saved locally by the side pane itself, so the chat model never sees them. You can also provide them as environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`.
+xAI is switched off by default; turn it on with its toggle in the same tab. Keys are saved locally by the side pane itself, so the chat model never sees them. You can also provide them as environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`, `EXA_API_KEY`.
+
+**Optional shared web search (Exa):** Off by default. To allow runs to opt into live web research (`web_search` and `web_get_contents` shared identically across all API seats), add an Exa API key and turn on the **Exa Web Search** toggle in **Keys & Models**. Even with the toggle on, runs stay closed-world unless `web_search: true` is explicitly passed (`tools` mode).
 
 ## Workflows
 
@@ -68,7 +70,7 @@ With the default models, a four-seat run in this repository's benchmark logs (`t
 
 ## Privacy and data handling
 
-The task text and the contents of any files you point Model Arena at are sent to each configured vendor's API (Anthropic, OpenAI, xAI, and Google if you use a Gemini key). Nothing is sent anywhere else. Runs, settings and keys are stored on your machine in the plugin data directory. Do not point it at material you are not allowed to share with those vendors.
+The task text and the contents of any files you point Model Arena at are sent to each configured vendor's API (Anthropic, OpenAI, xAI, and Google if you use a Gemini key). When you explicitly enable **Exa Web Search** in Settings *and* opt a run in with `web_search: true`, candidate search queries and allowed public URLs are also sent to Exa (`https://api.exa.ai`). Nothing is sent anywhere else. Runs, settings and keys are stored on your machine in the plugin data directory. Do not point it at material you are not allowed to share with those vendors.
 
 ## Sandbox
 

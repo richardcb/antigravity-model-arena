@@ -2,6 +2,15 @@
   "name": "antigravity-model-arena",
   "version": "0.1.0",
   "description": "Native Antigravity multi-model Arena plugin (Claude, GPT, Grok, Gemini) with blinded cross-model reactions, cross-vendor rubric judging, knowledge-work folder/dataset tools, and an interactive MCP App side pane.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/richardcb/antigravity-model-arena.git"
+  },
+  "homepage": "https://github.com/richardcb/antigravity-model-arena#readme",
+  "bugs": {
+    "url": "https://github.com/richardcb/antigravity-model-arena/issues"
+  },
   "type": "module",
   "private": true,
   "engines": {

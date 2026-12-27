@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build-test:
     # macOS: the sandbox tests depend on /usr/bin/sandbox-exec.

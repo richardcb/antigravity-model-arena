@@ -1,6 +1,6 @@
 # Implementation Plan: Opt-In Exa Web Search for Model Arena
 
-> **Status:** Ready for implementation (reconciled from 2 independent design reviews)
+> **Status:** Implemented (reconciled from 2 independent design reviews)
 > **Target Repo:** `antigravity-model-arena`
 > **Goal:** Give all four API-backed Arena seats (`anthropic`, `openai`, `xai`, `gemini`) shared, blinded, opt-in exploratory web research tools backed by the Exa REST API (`web_search`, `web_get_contents`), controlled by a single enable/disable slider and write-only `EXA_API_KEY` field in the side-pane Settings tab.
 
